@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from . import history, pipeline
+from . import history, pipeline, providers
 from .comfy import ComfyUI
 from .config import Settings
 from .jobs import JobContext, JobService
@@ -283,6 +283,7 @@ def build_router(svc: AppServices) -> APIRouter:
             "comfyui": comfy_ok,
             "comfyui_model": model,
             "comfyui_url": svc.comfy.url,
+            "engines": providers.engines(),
         }
 
     @router.post("/s")
@@ -352,8 +353,8 @@ def build_router(svc: AppServices) -> APIRouter:
             _progress(ctx, 30, f"удаление объектов ({body.engine})")
             t0 = time.perf_counter()
             with svc.inpaint_sem:
-                out, used, note = pipeline.inpaint(
-                    base, mask, body.engine, lama_side=settings.STUDIO_LAMA_SIDE
+                out, used, note = providers.get(body.engine).inpaint(
+                    base, mask, lama_side=settings.STUDIO_LAMA_SIDE
                 )
             ms = int((time.perf_counter() - t0) * 1000)
             if ctx is not None and ctx.cancelled():
@@ -438,6 +439,7 @@ def build_router(svc: AppServices) -> APIRouter:
             if ctx is not None and ctx.cancelled():
                 raise RuntimeError("Задача отменена")
             _progress(ctx, 85, "постобработка")
+            note = None if mask_arr is not None else "Без маски кадр перерисован целиком"
 
             def commit() -> tuple[int, int, dict[str, Any]]:
                 try:
@@ -462,7 +464,7 @@ def build_router(svc: AppServices) -> APIRouter:
                 if mask_arr is not None:
                     pipeline.imwrite(s.dir / "mask.png", mask_arr)
                 summary = history.apply_image(
-                    s, img, engine="comfyui", note=None, ms=ms, limit=settings.STUDIO_HISTORY_LIMIT
+                    s, img, engine="comfyui", note=note, ms=ms, limit=settings.STUDIO_HISTORY_LIMIT
                 )
                 store.touch(s)
                 return int(img.shape[1]), int(img.shape[0]), summary
@@ -474,7 +476,7 @@ def build_router(svc: AppServices) -> APIRouter:
                 "width": w,
                 "height": h,
                 "engine": "comfyui",
-                "note": None,
+                "note": note,
                 **summary,
             }
         finally:

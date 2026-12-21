@@ -564,6 +564,7 @@ const runMask = wrap(async () => {
 });
 const runPrompt = wrap(async () => {
   if (S.busy) return;
+  if (!S.strokes.length) toast('warn', 'Маска не задана: кадр будет перерисован целиком');
   const epoch = S.epoch, sid = S.sid;
   const body = {
     prompt: els.promptText.value.trim(), steps: S.steps,
@@ -582,6 +583,7 @@ const runPrompt = wrap(async () => {
   applyHistory(j);
   setSlot('cleaned', j.url); setView('cleaned');
   toast('success', `ComfyUI готово за ${(j.ms / 1000).toFixed(0)} с`);
+  if (j.note) toast('warn', j.note);
   if (S.hasRepl) scheduleCompose();
 });
 const cleanStep = wrap(async kind => {

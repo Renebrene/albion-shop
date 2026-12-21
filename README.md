@@ -51,6 +51,7 @@ albion-shop/
 │   ├── logging_setup.py     # JSON-логи + контекст request_id/owner/sid/job_id
 │   ├── history.py           # история очистки: apply/undo/redo, атомарные файлы
 │   ├── pipeline.py          # загрузка/валидация, inpaint (LaMa/OpenCV), compose
+│   ├── providers.py         # реестр движков удаления (InpaintProvider: opencv/lama)
 │   ├── comfy.py             # HTTP-клиент ComfyUI (уникальные имена, семафор)
 │   ├── main.py              # create_app(), API v1 + временные алиасы /api, статика
 │   ├── requirements.txt     # runtime-пины (Python 3.12)
@@ -109,7 +110,7 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (82 теста, ~90% строк)
+make test        # pytest с покрытием (83 теста, ~90% строк)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
 make fmt         # автоисправление ruff
 make bench       # scripts/bench_compose.py — время и пик RSS

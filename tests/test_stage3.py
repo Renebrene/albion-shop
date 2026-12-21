@@ -107,3 +107,13 @@ def test_prompt_protect_requires_mask(tmp_path: Path) -> None:
         )
         assert r.status_code == 422
         assert "требует основной маски" in r.json()["detail"]
+
+
+def test_provider_registry() -> None:
+    from server import providers
+
+    assert providers.get("opencv").name == "opencv"
+    assert providers.get("lama").name == "lama"
+    # Неизвестный движок безопасно падает на OpenCV.
+    assert providers.get("unknown").name == "opencv"
+    assert {e["name"] for e in providers.engines()} == {"opencv", "lama"}
