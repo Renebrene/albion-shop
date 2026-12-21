@@ -660,7 +660,10 @@ def test_inpaint_prompt_comfy_errors_and_success(
     assert captured["base_png"].startswith(b"\x89PNG")
     assert captured["mask_png"] is not None and captured["mask_png"].startswith(b"\x89PNG")
     cleaned = decode_image(client.get(j["url"]).content)
-    assert cleaned[60, 60][1] > 180  # зелёный результат ComfyUI
+    assert cleaned[40, 40][1] > 180  # зелёный результат ComfyUI внутри маски
+    # Гарантия: вне маски (с учётом dilate/растушёвки) остаётся исходник.
+    src = decode_image(client.get(f"/files/{sid}/source.png").content)
+    assert np.array_equal(cleaned[70:, 70:], src[70:, 70:])
     assert client.get(f"/files/{sid}/mask.png").status_code == 200
     entry = client.get(f"/api/v1/s/{sid}/history").json()["entries"][0]
     assert entry["engine"] == "comfyui"

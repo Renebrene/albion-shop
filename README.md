@@ -30,6 +30,7 @@
 - **TTL и квоты:** `STUDIO_TTL_DRAFTS_DAYS`, `STUDIO_TTL_PINNED_DAYS`, `STUDIO_MAX_GB`, закрепление сессии; фоновая очистка при старте и раз в час, `GET /system/storage`, `POST /system/cleanup`; при переполнении загрузка получает 507.
 - **Наблюдаемость:** JSON-логи с `request_id` (`X-Request-ID`), `owner`, `sid`, `job_id`, таймингами; `GET /readyz` (БД + диск + последний статус ComfyUI); OpenAPI по `STUDIO_ENABLE_DOCS`.
 - **Безопасные загрузки:** только JPG/PNG/WebP, проверка лимита пикселей до декодирования, EXIF-ориентация, альфа на белом фоне, лимит размера по `Content-Length` и потоково (413), понятные 422 на битые файлы/JSON/маски/quad.
+- **Защитная маска:** третья кисть «Защитить» — пиксели под ней не меняются при удалении (и для OpenCV/LaMa, и для ComfyUI); маска растеризуется в нативном разрешении исходника.
 - **История очистки:** шаги `history/step_XXXX.png` + `history.json`, Undo/Redo в UI; новый инпейнт после отмены отбрасывает redo-ветку; глубина ограничена `STUDIO_HISTORY_LIMIT`.
 - **Экспорт по спецификации:** `POST /api/v1/s/{sid}/export` принимает `{base, quad, params, fmt}` и не зависит от последнего сохранённого compose; файл удаляется после отдачи.
 - **Клиент без гонок:** `epoch` + `AbortController`, коалесцирующий live-предпросмотр, dirty-флаг отрисовки, redo штрихов маски.
@@ -108,7 +109,7 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (78 тестов, ~90% строк)
+make test        # pytest с покрытием (82 теста, ~90% строк)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
 make fmt         # автоисправление ruff
 make bench       # scripts/bench_compose.py — время и пик RSS

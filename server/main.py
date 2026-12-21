@@ -66,6 +66,8 @@ JOB_TERMINAL = ("done", "error", "cancelled")
 # --------------------------------------------------------------------------- #
 class InpaintBody(BaseModel):
     mask: str
+    # Защитная маска: пиксели под ней не меняются даже внутри маски удаления.
+    protect: str | None = None
     dilate: int = Field(6, ge=0, le=40)
     engine: Literal["opencv", "lama"] = "opencv"
 
@@ -73,6 +75,7 @@ class InpaintBody(BaseModel):
 class PromptBody(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
     mask: str | None = None
+    protect: str | None = None
     dilate: int = Field(6, ge=0, le=40)
     steps: int = Field(24, ge=4, le=60)
     denoise: float = Field(0.85, ge=0.3, le=1.0)
@@ -336,8 +339,16 @@ def build_router(svc: AppServices) -> APIRouter:
             base = pipeline.imread(s.base_path())
             mask = pipeline.decode_mask(body.mask, base.shape)
             mask = pipeline.dilate_mask(mask, body.dilate)
+            if body.protect:
+                protect = pipeline.decode_mask(body.protect, base.shape)
+                mask[protect > 127] = 0
             if not mask.any():
-                raise HTTPException(422, "Маска пуста — закрасьте то, что нужно убрать")
+                raise HTTPException(
+                    422,
+                    "Маска пуста после защитного слоя — уменьшите защиту"
+                    if body.protect
+                    else "Маска пуста — закрасьте то, что нужно убрать",
+                )
             _progress(ctx, 30, f"удаление объектов ({body.engine})")
             t0 = time.perf_counter()
             with svc.inpaint_sem:
@@ -368,6 +379,8 @@ def build_router(svc: AppServices) -> APIRouter:
     async def run_prompt(
         s: Session, body: PromptBody, ctx: JobContext | None = None
     ) -> dict[str, Any]:
+        if body.protect and not body.mask:
+            raise HTTPException(422, "Защитная маска требует основной маски")
         if not await svc.comfy.alive():
             raise HTTPException(
                 503,
@@ -387,6 +400,13 @@ def build_router(svc: AppServices) -> APIRouter:
                     base = pipeline.imread(bp)
                     mask = pipeline.decode_mask(body.mask, base.shape)
                     mask = pipeline.dilate_mask(mask, body.dilate)
+                    if body.protect:
+                        protect = pipeline.decode_mask(body.protect, base.shape)
+                        mask[protect > 127] = 0
+                        if not mask.any():
+                            raise HTTPException(
+                                422, "Маска пуста после защитного слоя — уменьшите защиту"
+                            )
                     if mask.any():
                         mask_arr = mask
                         ok, buf = cv2.imencode(".png", mask)
@@ -430,6 +450,15 @@ def build_router(svc: AppServices) -> APIRouter:
                     raise HTTPException(
                         502, f"ComfyUI вернул некорректное изображение: {exc}"
                     ) from exc
+                base = pipeline.imread(s.base_path())
+                if img.shape != base.shape:
+                    # Модель могла работать в своём разрешении — возвращаем к базе.
+                    img = cv2.resize(
+                        img, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_AREA
+                    )
+                if mask_arr is not None:
+                    # Гарантия: вне маски пиксели исходника не меняются.
+                    img = pipeline.composite_by_mask(base, img, mask_arr)
                 if mask_arr is not None:
                     pipeline.imwrite(s.dir / "mask.png", mask_arr)
                 summary = history.apply_image(

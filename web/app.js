@@ -5,7 +5,7 @@
 const S = {
   sid: null, dir: null, srcW: 0, srcH: 0, replW: 0, replH: 0,
   mode: 'mask', tool: 'brush', brushSize: 48, maskOpacity: .5, dilate: 6,
-  strokes: [], redoStrokes: [], quad: null, view: null,
+  strokes: [], protectStrokes: [], redoStrokes: [], strokeSeq: 0, quad: null, view: null,
   cleaned: false, hasRepl: false, hasResult: false,
   hist: { index: 0, total: 0, canUndo: false, canRedo: false },
   epoch: 0,
@@ -22,7 +22,7 @@ const coarse = matchMedia('(pointer: coarse)').matches;
 const $ = id => document.getElementById(id);
 const els = {};
 ['chipLama','chipCuda','chipComfy','chipSession','btnNew','btnExport','btnExportLabel','topProgress',
- 'toolBrush','toolEraser','btnUndo','btnRedo','btnClearMask','btnGuides','btnCompare','stageMeta','viewport',
+ 'toolBrush','toolEraser','toolProtect','btnUndo','btnRedo','btnClearMask','btnGuides','btnCompare','stageMeta','viewport',
  'dropzone','dzPick','dzBar','cvBase','cvPaint','cvUi','busy','busyLabel','busyTime','renderDot','viewBadge',
  'filmstrip','btnSourcePick','srcInfo','maskControls','promptControls','shieldHint','engineSel',
  'rngBrush','valBrush','rngDilate','valDilate','rngMaskOp','valMaskOp','btnRunMask',
@@ -175,35 +175,51 @@ function strokePath(ctx, pts) {
   for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
   ctx.stroke();
 }
+function drawStrokeLayer(ctx, strokes, color, alpha) {
+  ctx.lineCap = ctx.lineJoin = 'round';
+  for (const st of strokes) {
+    ctx.globalCompositeOperation = st.tool === 'eraser' ? 'destination-out' : 'source-over';
+    ctx.globalAlpha = st.tool === 'eraser' ? 1 : alpha;
+    ctx.strokeStyle = ctx.fillStyle = color;
+    ctx.lineWidth = Math.max(1, st.size * V.k);
+    strokePath(ctx, st.pts.map(p => [V.ox + p[0] * V.k, V.oy + p[1] * V.k]));
+  }
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+}
+let protectCanvas = null;
 function replayStrokes() {
   ctxP.clearRect(0, 0, V.vw, V.vh);
-  ctxP.lineCap = ctxP.lineJoin = 'round';
-  for (const st of S.strokes) {
-    ctxP.globalCompositeOperation = st.tool === 'eraser' ? 'destination-out' : 'source-over';
-    ctxP.globalAlpha = st.tool === 'eraser' ? 1 : S.maskOpacity;
-    ctxP.strokeStyle = ctxP.fillStyle = '#FF3D8A';
-    ctxP.lineWidth = Math.max(1, st.size * V.k);
-    strokePath(ctxP, st.pts.map(p => [V.ox + p[0] * V.k, V.oy + p[1] * V.k]));
+  drawStrokeLayer(ctxP, S.strokes, '#FF3D8A', S.maskOpacity);
+  if (S.protectStrokes.length) {
+    // Защитный слой рисуется отдельно, чтобы ластик не стирал обычную маску.
+    if (!protectCanvas) protectCanvas = document.createElement('canvas');
+    if (protectCanvas.width !== Math.round(V.vw)) protectCanvas.width = Math.round(V.vw);
+    if (protectCanvas.height !== Math.round(V.vh)) protectCanvas.height = Math.round(V.vh);
+    const pc = protectCanvas.getContext('2d');
+    pc.clearRect(0, 0, V.vw, V.vh);
+    drawStrokeLayer(pc, S.protectStrokes, '#22D3EE', .85);
+    ctxP.drawImage(protectCanvas, 0, 0);
   }
-  ctxP.globalCompositeOperation = 'source-over'; ctxP.globalAlpha = 1;
   requestUi();
 }
-function maskDataURL() {
-  const k = Math.min(1, 2048 / Math.max(S.srcW, S.srcH));
-  const w = Math.max(1, Math.round(S.srcW * k)), h = Math.max(1, Math.round(S.srcH * k));
+function strokesDataURL(strokes) {
+  // Маска в нативном разрешении исходника (без лимита 2048 из v0.1).
+  const w = Math.max(1, S.srcW), h = Math.max(1, S.srcH);
   const layer = document.createElement('canvas'); layer.width = w; layer.height = h;
   const lc = layer.getContext('2d'); lc.lineCap = lc.lineJoin = 'round';
-  for (const st of S.strokes) {
+  for (const st of strokes) {
     lc.globalCompositeOperation = st.tool === 'eraser' ? 'destination-out' : 'source-over';
     lc.globalAlpha = 1; lc.strokeStyle = lc.fillStyle = '#fff';
-    lc.lineWidth = Math.max(1, st.size * k);
-    strokePath(lc, st.pts.map(p => [p[0] * k, p[1] * k]));
+    lc.lineWidth = Math.max(1, st.size);
+    strokePath(lc, st.pts);
   }
   const out = document.createElement('canvas'); out.width = w; out.height = h;
   const oc = out.getContext('2d'); oc.fillStyle = '#000'; oc.fillRect(0, 0, w, h);
   oc.drawImage(layer, 0, 0);
   return out.toDataURL('image/png');
 }
+function maskDataURL() { return strokesDataURL(S.strokes); }
+function protectDataURL() { return strokesDataURL(S.protectStrokes); }
 
 /* ═══ UI-слой: курсор, углы, разделитель — rAF только при изменениях ═══ */
 const ptr = { x: 0, y: 0, inside: false };
@@ -309,6 +325,7 @@ function setTool(t) {
   S.tool = t;
   els.toolBrush.classList.toggle('active', t === 'brush');
   els.toolEraser.classList.toggle('active', t === 'eraser');
+  els.toolProtect.classList.toggle('active', t === 'protect');
   updateCursor(); requestUi();
 }
 function setSlot(view, url) {
@@ -322,10 +339,10 @@ function updateGates() {
   const paint = paintable() && idle;
   els.btnRunMask.disabled = !(S.sid && S.strokes.length && idle);
   els.btnRunPrompt.disabled = !(S.sid && CAPS.comfyui && els.promptText.value.trim() && idle);
-  els.btnUndo.disabled = !(S.strokes.length && paint);
+  els.btnUndo.disabled = !((S.strokes.length || S.protectStrokes.length) && paint);
   els.btnRedo.disabled = !(S.redoStrokes.length && paint);
-  els.btnClearMask.disabled = !(S.strokes.length && paint);
-  els.toolBrush.disabled = els.toolEraser.disabled = !paint;
+  els.btnClearMask.disabled = !((S.strokes.length || S.protectStrokes.length) && paint);
+  els.toolBrush.disabled = els.toolEraser.disabled = els.toolProtect.disabled = !paint;
   els.btnExport.disabled = els.btnExport2.disabled = !(S.hasResult && S.quad && S.hasRepl && idle && !exportBusy);
   els.btnCleanDl.disabled = !S.cleaned;
   els.cleanHistory.hidden = !(S.hist.total > 0);
@@ -532,13 +549,13 @@ const runMask = wrap(async () => {
   const epoch = S.epoch, sid = S.sid;
   const j = await runJob(
     `/api/v1/s/${sid}/jobs/inpaint`,
-    { mask: maskDataURL(), engine, dilate: S.dilate },
+    { mask: maskDataURL(), protect: S.protectStrokes.length ? protectDataURL() : null, engine, dilate: S.dilate },
     engine === 'lama' ? 'Удаляю объекты · LaMa…' : 'Удаляю объекты · OpenCV…',
   );
   if (!j || epoch !== S.epoch || sid !== S.sid) return;
   IMG.cleaned = await loadImg(j.url);
   if (epoch !== S.epoch || sid !== S.sid) return;
-  S.cleaned = true; S.strokes = []; S.redoStrokes = []; replayStrokes();
+  S.cleaned = true; S.strokes = []; S.protectStrokes = []; S.redoStrokes = []; replayStrokes();
   applyHistory(j);
   setSlot('cleaned', j.url); setView('cleaned');
   toast('success', `Готово за ${(j.ms / 1000).toFixed(1)} с · ${j.engine === 'lama' ? 'LaMa' : 'OpenCV'}`);
@@ -552,6 +569,7 @@ const runPrompt = wrap(async () => {
     prompt: els.promptText.value.trim(), steps: S.steps,
     denoise: +els.rngDenoise.value / 100, seed: +els.seedInput.value || 0,
     dilate: S.dilate, mask: S.strokes.length ? maskDataURL() : null,
+    protect: S.protectStrokes.length ? protectDataURL() : null,
   };
   const j = await runJob(
     `/api/v1/s/${sid}/jobs/inpaint-prompt`, body,
@@ -560,7 +578,7 @@ const runPrompt = wrap(async () => {
   if (!j || epoch !== S.epoch || sid !== S.sid) return;
   IMG.cleaned = await loadImg(j.url);
   if (epoch !== S.epoch || sid !== S.sid) return;
-  S.cleaned = true; S.strokes = []; S.redoStrokes = []; replayStrokes();
+  S.cleaned = true; S.strokes = []; S.protectStrokes = []; S.redoStrokes = []; replayStrokes();
   applyHistory(j);
   setSlot('cleaned', j.url); setView('cleaned');
   toast('success', `ComfyUI готово за ${(j.ms / 1000).toFixed(0)} с`);
@@ -612,10 +630,15 @@ els.cvUi.addEventListener('pointerdown', e => {
     if (pointInPoly(p.x, p.y, pts)) { drag = { type: 'move', id: e.pointerId, last: p }; return; }
   }
   if (S.mode !== 'shield' && paintable()) {
-    const tool = e.button === 2 ? 'eraser' : S.tool;
+    const eraser = e.button === 2;
+    const protect = !eraser && S.tool === 'protect';
+    const list = protect ? S.protectStrokes : S.strokes;
     S.redoStrokes = [];
-    S.strokes.push({ tool, size: S.brushSize, pts: [[p.ix, p.iy]] });
-    drag = { type: 'paint', id: e.pointerId };
+    list.push({
+      tool: eraser ? 'eraser' : (protect ? 'brush' : S.tool),
+      size: S.brushSize, pts: [[p.ix, p.iy]], seq: ++S.strokeSeq,
+    });
+    drag = { type: 'paint', id: e.pointerId, list };
     replayStrokes(); updateGates();
   }
 });
@@ -634,7 +657,7 @@ els.cvUi.addEventListener('pointermove', e => {
   }
   if (e.pointerId !== drag.id) return;
   if (drag.type === 'paint') {
-    const st = S.strokes[S.strokes.length - 1];
+    const st = drag.list[drag.list.length - 1];
     const last = st.pts[st.pts.length - 1];
     if (Math.hypot(p.ix - last[0], p.iy - last[1]) > 1.2) { st.pts.push([p.ix, p.iy]); replayStrokes(); }
   } else if (drag.type === 'corner') {
@@ -680,21 +703,28 @@ bindRange(els.rngDenoise, els.valDenoise, v => v + '%', () => {});
 
 /* ═══ прочие контролы ═══ */
 function undoStroke() {
-  if (!S.strokes.length || S.busy) return;
-  S.redoStrokes.push(S.strokes.pop());
+  if (S.busy) return;
+  const m = S.strokes[S.strokes.length - 1], p = S.protectStrokes[S.protectStrokes.length - 1];
+  if (!m && !p) return;
+  let kind, st;
+  if (!p || (m && m.seq > p.seq)) { kind = 'mask'; st = S.strokes.pop(); }
+  else { kind = 'protect'; st = S.protectStrokes.pop(); }
+  S.redoStrokes.push({ kind, st });
   replayStrokes(); updateGates();
 }
 function redoStroke() {
-  if (!S.redoStrokes.length || S.busy) return;
-  S.strokes.push(S.redoStrokes.pop());
+  if (S.busy || !S.redoStrokes.length) return;
+  const { kind, st } = S.redoStrokes.pop();
+  (kind === 'protect' ? S.protectStrokes : S.strokes).push(st);
   replayStrokes(); updateGates();
 }
 document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setMode(t.dataset.mode)));
 els.toolBrush.addEventListener('click', () => setTool('brush'));
 els.toolEraser.addEventListener('click', () => setTool('eraser'));
+els.toolProtect.addEventListener('click', () => setTool('protect'));
 els.btnUndo.addEventListener('click', undoStroke);
 els.btnRedo.addEventListener('click', redoStroke);
-els.btnClearMask.addEventListener('click', () => { S.strokes = []; S.redoStrokes = []; replayStrokes(); updateGates(); });
+els.btnClearMask.addEventListener('click', () => { S.strokes = []; S.protectStrokes = []; S.redoStrokes = []; replayStrokes(); updateGates(); });
 els.btnGuides.addEventListener('click', () => { S.guides = !S.guides; els.btnGuides.classList.toggle('active', S.guides); });
 els.btnCompare.addEventListener('click', () => {
   if (S.view !== 'result') return;
@@ -828,6 +858,7 @@ window.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (k === 'b' || k === 'и') setTool('brush');
   if (k === 'e' || k === 'у') setTool('eraser');
+  if (k === 'p' || k === 'з') setTool('protect');
   if (e.key === '[' || e.key === ']') {
     els.rngBrush.value = clamp(+els.rngBrush.value + (e.key === ']' ? 6 : -6), 4, 200);
     els.rngBrush.dispatchEvent(new Event('input'));
@@ -847,7 +878,7 @@ function resetState(full) {
   setBusy(false);
   exportBusy = false;
   S.sid = S.dir = null; S.srcW = S.srcH = S.replW = S.replH = 0;
-  S.strokes = []; S.redoStrokes = []; S.quad = null;
+  S.strokes = []; S.protectStrokes = []; S.redoStrokes = []; S.quad = null;
   S.cleaned = S.hasRepl = S.hasResult = false;
   S.hist = { index: 0, total: 0, canUndo: false, canRedo: false };
   S.compare = false; S.hoverCorner = -1; S.hoverInside = false;
