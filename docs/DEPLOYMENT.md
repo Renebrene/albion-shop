@@ -100,6 +100,7 @@ uvicorn server.main:app --host 127.0.0.1 --port 8000
 | `STUDIO_COMPOSE_CONCURRENCY` | `2` | одновременных CPU-композитов (preview/export) |
 | `STUDIO_INPAINT_CONCURRENCY` | `2` | одновременных операций удаления (OpenCV/LaMa) |
 | `STUDIO_COMFY_CONCURRENCY` | `1` | одновременных генераций в ComfyUI (GPU-слот) |
+| `STUDIO_GPU_CONCURRENCY` | `1` | единый GPU-слот для LaMa и ComfyUI; остальные задачи ждут с сообщением в очереди |
 | `STUDIO_DEFAULT_OWNER` | `local` | владелец сессий до появления пользователей (этап 2) |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | адрес ComfyUI |
 | `COMFYUI_CHECKPOINT` | пусто | якорь модели; пусто — первый чекпойнт из ComfyUI |

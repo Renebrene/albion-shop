@@ -382,7 +382,11 @@ async function pollJob(id, epoch, sid) {
     if (j.status === 'done') return j.result;
     if (j.status === 'error') throw new Error(j.error || 'Задача завершилась ошибкой');
     if (j.status === 'cancelled') throw new Error('Задача отменена');
-    if (j.stage) els.busyLabel.textContent = j.stage + (j.progress ? ` · ${Math.round(j.progress)}%` : '');
+    if (j.status === 'queued') {
+      els.busyLabel.textContent = 'В очереди' + (j.queue_position ? ` · позиция ${j.queue_position}` : '') + '…';
+    } else if (j.stage) {
+      els.busyLabel.textContent = j.stage + (j.progress ? ` · ${Math.round(j.progress)}%` : '');
+    }
     await new Promise(r => setTimeout(r, 400));
   }
 }

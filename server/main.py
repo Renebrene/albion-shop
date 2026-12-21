@@ -243,6 +243,23 @@ def build_router(svc: AppServices) -> APIRouter:
             raise HTTPException(404, "Задача не найдена")
         return job
 
+    def job_payload(job: dict[str, Any]) -> dict[str, Any]:
+        """Задача + позиция в очереди (1 — следующая) для сообщения клиенту."""
+        out = dict(job)
+        position = 0
+        if job["status"] == "queued":
+            active = [
+                j
+                for j in storage.list_jobs(limit=500)
+                if j["kind"] == job["kind"] and j["status"] in ("queued", "running")
+            ]
+            active.sort(key=lambda j: (j["created_at"], j["id"]))
+            ids = [j["id"] for j in active]
+            if job["id"] in ids:
+                position = ids.index(job["id"]) + 1
+        out["queue_position"] = position
+        return out
+
     @router.get("/caps")
     async def api_caps(force: int = 0) -> dict[str, Any]:
         lama = await run_in_threadpool(pipeline.lama_status)
@@ -588,7 +605,9 @@ def build_router(svc: AppServices) -> APIRouter:
             sid_var.set(sid)
             return run_inpaint(s, body, ctx)
 
-        return svc.jobs.submit(sid=sid, owner=owner, kind="inpaint", runner=runner)
+        return svc.jobs.submit(
+            sid=sid, owner=owner, kind="inpaint", runner=runner, gpu=body.engine == "lama"
+        )
 
     @router.post("/s/{sid}/jobs/inpaint-prompt", status_code=202)
     async def api_job_prompt(
@@ -601,7 +620,7 @@ def build_router(svc: AppServices) -> APIRouter:
             sid_var.set(sid)
             return await run_prompt(s, body, ctx)
 
-        return svc.jobs.submit(sid=sid, owner=owner, kind="prompt", runner=runner)
+        return svc.jobs.submit(sid=sid, owner=owner, kind="prompt", runner=runner, gpu=True)
 
     @router.get("/s/{sid}/jobs")
     def api_session_jobs(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
@@ -610,14 +629,14 @@ def build_router(svc: AppServices) -> APIRouter:
 
     @router.get("/jobs/{job_id}")
     def api_job(job_id: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
-        return job_or_404(job_id, owner)
+        return job_payload(job_or_404(job_id, owner))
 
     @router.post("/jobs/{job_id}/cancel")
     def api_job_cancel(job_id: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
         job_or_404(job_id, owner)
         job = svc.jobs.cancel(job_id)
         assert job is not None
-        return job
+        return job_payload(job)
 
     @router.get("/jobs/{job_id}/events")
     async def api_job_events(job_id: str, owner: str = Depends(owner_of)) -> StreamingResponse:
@@ -629,8 +648,18 @@ def build_router(svc: AppServices) -> APIRouter:
                 job = storage.get_job(job_id)
                 if job is None:
                     break
+                payload = job_payload(job)
                 payload = {
-                    k: job[k] for k in ("id", "status", "progress", "stage", "error", "result")
+                    k: payload[k]
+                    for k in (
+                        "id",
+                        "status",
+                        "progress",
+                        "stage",
+                        "error",
+                        "result",
+                        "queue_position",
+                    )
                 }
                 text = json.dumps(payload, ensure_ascii=False)
                 if text != last:

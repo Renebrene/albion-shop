@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     STUDIO_INPAINT_CONCURRENCY: int = Field(2, ge=1, le=32)
     # Сколько задач одновременно отправляется в ComfyUI (GPU-нагрузка).
     STUDIO_COMFY_CONCURRENCY: int = Field(1, ge=1, le=8)
+    # Единый GPU-слот для всех тяжёлых задач (LaMa и ComfyUI): по умолчанию 1,
+    # остальные задачи ждут в очереди с сообщением клиенту.
+    STUDIO_GPU_CONCURRENCY: int = Field(1, ge=1, le=8)
     # Владелец сессий в локальном режиме (без аутентификации). При появлении
     # пользователей в этапе 2 заменяется реальным owner_id.
     STUDIO_DEFAULT_OWNER: str = "local"

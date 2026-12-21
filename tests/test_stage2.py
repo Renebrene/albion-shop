@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
 
+from server.jobs import JobService
 from server.main import create_app
+from server.storage import Storage
 
 from .conftest import make_image_bytes, make_mask_data_url, make_settings
 
@@ -234,6 +237,58 @@ def test_interrupted_jobs_marked_after_restart(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # 2.7: наблюдаемость
 # --------------------------------------------------------------------------- #
+def test_gpu_slot_queues_jobs(tmp_path: Path) -> None:
+    """LaMa и ComfyUI делят один GPU-слот: вторая задача ждёт и сообщает об этом."""
+
+    async def scenario() -> None:
+        settings = make_settings(tmp_path)
+        storage = Storage(tmp_path / "jobs.db")
+        jobs = JobService(storage, settings)
+        gate = asyncio.Event()
+
+        async def runner(ctx: Any) -> dict[str, Any]:
+            await gate.wait()
+            return {"ok": True}
+
+        j1 = jobs.submit(sid="s1", owner="o", kind="inpaint", runner=runner, gpu=True)
+        j2 = jobs.submit(sid="s2", owner="o", kind="prompt", runner=runner, gpu=True)
+        await asyncio.sleep(0.05)
+        second = storage.get_job(j2["id"])
+        assert second is not None
+        assert second["status"] == "queued"
+        assert second["stage"] == "в очереди: ждёт GPU"
+        gate.set()
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if storage.get_job(j2["id"])["status"] == "done":
+                break
+        assert storage.get_job(j1["id"])["status"] == "done"
+        assert storage.get_job(j2["id"])["status"] == "done"
+        await jobs.stop()
+        storage.close()
+
+    asyncio.run(scenario())
+
+
+def test_job_queue_position_and_message(tmp_path: Path) -> None:
+    with TestClient(create_app(make_settings(tmp_path, STUDIO_INPAINT_CONCURRENCY=1))) as c:
+        svc = c.app.state.services
+        sid = _upload(c)["sid"]
+        mask = make_mask_data_url(160, 120)
+        s = svc.store.get(sid)
+        with s.lock:  # первая задача займёт слот и будет ждать блокировку
+            j1 = c.post(f"/api/v1/s/{sid}/jobs/inpaint", json={"mask": mask}).json()
+            time.sleep(0.1)
+            j2 = c.post(f"/api/v1/s/{sid}/jobs/inpaint", json={"mask": mask}).json()
+            time.sleep(0.1)
+            st = c.get(f"/api/v1/jobs/{j2['id']}").json()
+            assert st["status"] == "queued", st
+            assert st["queue_position"] == 2, st
+            assert "очеред" in st["stage"], st
+        assert _wait_job(c, j1["id"])["status"] == "done"
+        assert _wait_job(c, j2["id"])["status"] == "done"
+
+
 def test_readyz_and_request_id(tmp_path: Path) -> None:
     with TestClient(create_app(make_settings(tmp_path))) as c:
         r = c.get("/readyz")

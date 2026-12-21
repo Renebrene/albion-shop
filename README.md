@@ -26,6 +26,7 @@
 - **Работа не теряется:** метаданные сессий и задач в SQLite (`STUDIO_TEMP/studio.db`), сессии восстанавливаются после рестарта сервера, `localStorage` возвращает последнюю сессию после перезагрузки страницы (слоты, углы, слайдеры, история).
 - **Владельцы сессий:** у каждой сессии есть `owner` (пока `X-Owner`/`STUDIO_DEFAULT_OWNER`), чужая сессия/файл/задача отвечают 404; список `GET /api/v1/sessions` — только свои.
 - **Задачи с прогрессом:** `POST .../jobs/inpaint` и `.../jobs/inpaint-prompt` → `202 {job_id}`, статус/прогресс/стадия, отмена, SSE-события; в UI — прогресс и кнопка «Отменить». Задачи переживают рестарт как «прервано» и не смешиваются между сессиями.
+- **GPU-очередь:** LaMa и ComfyUI делят один GPU-слот (`STUDIO_GPU_CONCURRENCY`, по умолчанию 1). Если видеокарта занята, новая задача получает статус «в очереди: ждёт GPU» (и позицию в очереди) вместо параллельного запуска.
 - **TTL и квоты:** `STUDIO_TTL_DRAFTS_DAYS`, `STUDIO_TTL_PINNED_DAYS`, `STUDIO_MAX_GB`, закрепление сессии; фоновая очистка при старте и раз в час, `GET /system/storage`, `POST /system/cleanup`; при переполнении загрузка получает 507.
 - **Наблюдаемость:** JSON-логи с `request_id` (`X-Request-ID`), `owner`, `sid`, `job_id`, таймингами; `GET /readyz` (БД + диск + последний статус ComfyUI); OpenAPI по `STUDIO_ENABLE_DOCS`.
 - **Безопасные загрузки:** только JPG/PNG/WebP, проверка лимита пикселей до декодирования, EXIF-ориентация, альфа на белом фоне, лимит размера по `Content-Length` и потоково (413), понятные 422 на битые файлы/JSON/маски/quad.
@@ -107,7 +108,7 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (76 тестов, ~91% строк)
+make test        # pytest с покрытием (78 тестов, ~90% строк)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
 make fmt         # автоисправление ruff
 make bench       # scripts/bench_compose.py — время и пик RSS
@@ -169,6 +170,7 @@ ESLint, сборка Docker-образа со smoke-проверкой `/healthz
 | `STUDIO_COMPOSE_CONCURRENCY` | `2` | одновременных CPU-композитов |
 | `STUDIO_INPAINT_CONCURRENCY` | `2` | одновременных операций удаления |
 | `STUDIO_COMFY_CONCURRENCY` | `1` | одновременных генераций ComfyUI |
+| `STUDIO_GPU_CONCURRENCY` | `1` | единый GPU-слот для LaMa и ComfyUI; остальные задачи ждут в очереди |
 | `STUDIO_DEFAULT_OWNER` | `local` | владелец сессий до этапа 2 |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | адрес ComfyUI |
 | `COMFYUI_CHECKPOINT` | пусто (первый из списка) | имя модели ComfyUI |
