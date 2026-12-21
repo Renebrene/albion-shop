@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+from PIL import Image
 
 from server import comfy as comfy_mod
 from server.comfy import ComfyUI
+from server.workflows import Workflow
 from tests.conftest import make_image_bytes
 
 
@@ -37,6 +41,7 @@ class FakeComfy:
         self.uploads: list[dict[str, Any]] = []
         self.workflows: list[dict[str, Any]] = []
         self.client_ids: list[str] = []
+        self.deleted: list[str] = []
         self.object_info_calls = 0
         self.stats_calls = 0
         self._lock = threading.Lock()
@@ -165,6 +170,12 @@ class FakeComfy:
                         fake._prompts[pid] = {"ok": True}
                     self._json(200, {"prompt_id": pid, "number": fake._n})
                     return
+                if path == "/history":
+                    data = json.loads(raw.decode("utf-8")) if raw else {}
+                    with fake._lock:
+                        fake.deleted.extend(data.get("delete", []))
+                    self._json(200, {})
+                    return
                 self._json(404, {"error": "unknown path"})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -277,6 +288,8 @@ def test_comfy_timeout_and_errors() -> None:
         c = ComfyUI(url=fake.url, timeout=2.0)
         with pytest.raises(RuntimeError, match="ошибке генерации"):
             asyncio.run(c.generate(base_png, None, "p", 8, 0.8, 1))
+        # Выходы неудачной генерации тоже убираются из истории ComfyUI.
+        assert fake.deleted == ["p1"]
 
 
 def test_comfy_unreachable_server_raises() -> None:
@@ -284,3 +297,52 @@ def test_comfy_unreachable_server_raises() -> None:
     c = ComfyUI(url="http://127.0.0.1:9", timeout=0.2)
     with pytest.raises(httpx.ConnectError):
         asyncio.run(c.generate(make_image_bytes(8, 8), None, "p", 8, 0.8, 1, timeout=0.2))
+
+
+def _png_size(raw_multipart: bytes) -> tuple[int, int]:
+    """Размер PNG, вытащенного из multipart-тела загрузки."""
+    start = raw_multipart.find(b"\x89PNG\r\n\x1a\n")
+    end = raw_multipart.find(b"IEND", start) + 8
+    return Image.open(io.BytesIO(raw_multipart[start:end])).size
+
+
+def test_comfy_workflow_params_prescale_and_history_cleanup() -> None:
+    base_png = make_image_bytes(24, 16)
+    mask_png = make_image_bytes(24, 16, (255, 255, 255))
+    wf = Workflow(
+        name="tiny", resolution=8, grow_mask_by=3, sampler="euler", scheduler="simple", cfg=5.5
+    )
+    with FakeComfy() as fake:
+        c = ComfyUI(url=fake.url, timeout=5.0, workflow=wf)
+        assert asyncio.run(c.generate(base_png, mask_png, "p", 10, 0.7, 5)) == fake.output_png
+        posted = fake.workflows[0]
+        assert posted["6"]["inputs"]["grow_mask_by"] == 3
+        assert posted["7"]["inputs"]["sampler_name"] == "euler"
+        assert posted["7"]["inputs"]["scheduler"] == "simple"
+        assert posted["7"]["inputs"]["cfg"] == 5.5
+        # Прескейл под модель: 24×16 → максимальная сторона 8 → 8×5.
+        src = next(u for u in fake.uploads if u["name"].startswith("shield_src_"))
+        mask = next(u for u in fake.uploads if u["name"].startswith("shield_mask_"))
+        assert _png_size(src["body"]) == (8, 5)
+        assert _png_size(mask["body"]) == (8, 5)
+        # Выходы SaveImage удалены из истории после получения результата.
+        assert fake.deleted == ["p1"]
+
+
+def test_workflow_registry_and_fallback(tmp_path: Path) -> None:
+    from server import workflows
+
+    d = tmp_path / "wf"
+    d.mkdir()
+    (d / "a.json").write_text(
+        json.dumps({"name": "a", "resolution": 1024, "grow_mask_by": 4, "cfg": 5}),
+        encoding="utf-8",
+    )
+    (d / "bad.json").write_text("{not json", encoding="utf-8")
+    reg = workflows.load_registry(d)
+    assert reg["a"].resolution == 1024
+    assert reg["a"].grow_mask_by == 4
+    assert reg["a"].cfg == 5.0
+    assert workflows.get("a", reg).name == "a"
+    assert workflows.get("missing", reg).name == "default"
+    assert {w["name"] for w in workflows.describe(reg)} == {"default", "a"}

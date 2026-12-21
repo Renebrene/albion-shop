@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     # --- ComfyUI ---
     COMFYUI_URL: str = "http://127.0.0.1:8188"
     COMFYUI_CHECKPOINT: str = ""
+    # Активный шаблон воркфлоу и каталог реестра (server/workflows/*.json).
+    COMFYUI_WORKFLOW: str = "default"
+    COMFYUI_WORKFLOWS_DIR: Path = ROOT / "server" / "workflows"
     COMFYUI_NEGATIVE: str = DEFAULT_NEGATIVE
     COMFYUI_TIMEOUT: float = Field(240.0, ge=5.0, le=3600.0)
 

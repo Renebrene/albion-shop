@@ -21,6 +21,7 @@
 | `server/history.py` | История очистки: `history.json` + `history/step_XXXX.png`, `cleaned.png` как текущий шаг. `apply_image` (новый шаг, отбрасывание redo-ветки, trim по лимиту, синхронизация `cleaned.png`), `undo`, `redo`, `public_state`, `summary`, `load` (санитизация путей/битого JSON). `HistoryError` → 409 |
 | `server/pipeline.py` | Чистые функции обработки: `save_upload`/`load_image_bgr`/`_prepare_image` (allowlist JPEG/PNG/WebP, лимит пикселей до декодирования, EXIF-транспонирование, альфа на белом, `max_side`), `validate_quad` (4 точки, конечность, выпуклость, без самопересечений, clamp `[-1,2]`, площадь), `decode_mask`/`dilate_mask`, `imwrite`/`imread` (атомарная запись tmp → replace, создание каталога), `inpaint` (OpenCV TELEA / LaMa с fallback и `note`), `composite_by_mask` (вне маски пиксели базы не меняются), `compose`/`compose_preview`, `lama_status`/`cuda_ready` |
 | `server/providers.py` | Реестр движков удаления: `InpaintProvider` (Protocol), `OpenCVProvider`, `LamaProvider`, `get(name)` с безопасным fallback, `engines()` для `/caps` |
+| `server/workflows.py` | Реестр воркфлоу-шаблонов ComfyUI из `server/workflows/*.json`: `resolution` (прескейл), `grow_mask_by`, `sampler`, `scheduler`, `cfg`, `denoise_default`; `load_registry`, `get` с fallback на `default`, `describe` для `/caps` |
 | `server/comfy.py` | `ComfyUI`: `alive(force)` с кэшем 10 с, `pick_model()` (настройка/кэш/первый чекпойнт ComfyUI), `generate()` под `asyncio.Semaphore`, уникальные UUID-имена входов `shield_src_<token>.png`/`shield_mask_<token>.png` и префикс выхода `shield_studio_<token>`, `overwrite=false`, сборка workflow, опрос `/history/{pid}` с настраиваемым `POLL_INTERVAL`, таймаут, ошибки `RuntimeError`/`TimeoutError` |
 | `server/main.py` | `create_app(settings)` + `AppServices(settings, store, storage, maint, jobs, comfy, compose_sem, inpaint_sem)`; Pydantic-схемы (`ComposeBody`, `ExportBody`, `PromptBody`, `InpaintBody`, `PinBody`); роутеры API (`/api/v1` и временный алиас `/api`), файловый whitelist `/files/{sid}/{name}`, JSON-404 для неизвестных `/api/...`, `/healthz`, `/readyz`, middleware лимита `Content-Length` и request-id/JSON-лога, обработчики 422/500, раздача `web/`; `lifespan` запускает фоновую очистку и сервис задач |
 | `web/*` | SPA без сборщика: `index.html` (fonts.css, aria-label, кнопки Undo/Redo очистки), `style.css`, `app.js` (см. 0.6), self-hosted шрифты `web/fonts/` |
@@ -196,7 +197,7 @@ replacement/очистки/шага истории или сессия заня�
 
 ### 0.8. Качество и проверки
 
-- 83 pytest-теста, покрытие строк ~90% (`pytest --cov=server`); тесты покрывают
+- 85 pytest-тестов, покрытие строк ~90% (`pytest --cov=server`); тесты покрывают
   пайплайн, историю, ComfyUI-адаптер (fake HTTP-сервер), API-валидацию, лимиты
   413/422, path traversal, fallback LaMa, конкурентность и изоляцию сессий,
   рестарт с SQLite, изоляцию владельцев, задачи/отмену/SSE, TTL и квоты, `/readyz`.

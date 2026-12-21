@@ -104,6 +104,7 @@ uvicorn server.main:app --host 127.0.0.1 --port 8000
 | `STUDIO_DEFAULT_OWNER` | `local` | владелец сессий до появления пользователей (этап 2) |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | адрес ComfyUI |
 | `COMFYUI_CHECKPOINT` | пусто | якорь модели; пусто — первый чекпойнт из ComfyUI |
+| `COMFYUI_WORKFLOW` | `default` | шаблон воркфлоу из `server/workflows/*.json` |
 | `COMFYUI_TIMEOUT` | `240` | таймаут ожидания генерации, с |
 | `STUDIO_ENABLE_DOCS` | `false` | включить `/docs` и OpenAPI |
 | `STUDIO_LOG_LEVEL` | `INFO` | уровень логов |

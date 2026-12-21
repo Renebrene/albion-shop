@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from . import history, pipeline, providers
+from . import history, pipeline, providers, workflows
 from .comfy import ComfyUI
 from .config import Settings
 from .jobs import JobContext, JobService
@@ -283,6 +283,8 @@ def build_router(svc: AppServices) -> APIRouter:
             "comfyui": comfy_ok,
             "comfyui_model": model,
             "comfyui_url": svc.comfy.url,
+            "workflow": svc.comfy.workflow.name,
+            "workflows": workflows.describe(svc.comfy.workflows),
             "engines": providers.engines(),
         }
 
@@ -757,12 +759,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     maint = StorageManager(settings=settings, store=store)
     jobs = JobService(storage, settings)
+    registry = workflows.load_registry(settings.COMFYUI_WORKFLOWS_DIR)
     comfy = ComfyUI(
         url=settings.COMFYUI_URL,
         checkpoint=settings.COMFYUI_CHECKPOINT,
         negative=settings.COMFYUI_NEGATIVE,
         timeout=settings.COMFYUI_TIMEOUT,
         concurrency=settings.STUDIO_COMFY_CONCURRENCY,
+        workflow=workflows.get(settings.COMFYUI_WORKFLOW, registry),
+        workflows=registry,
     )
     svc = AppServices(
         settings=settings,

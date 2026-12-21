@@ -1,0 +1,9 @@
+{
+  "name": "sdxl-inpaint",
+  "resolution": 1024,
+  "grow_mask_by": 16,
+  "sampler": "dpmpp_2m",
+  "scheduler": "karras",
+  "cfg": 7.0,
+  "denoise_default": 0.85
+}

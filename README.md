@@ -52,6 +52,7 @@ albion-shop/
 │   ├── history.py           # история очистки: apply/undo/redo, атомарные файлы
 │   ├── pipeline.py          # загрузка/валидация, inpaint (LaMa/OpenCV), compose
 │   ├── providers.py         # реестр движков удаления (InpaintProvider: opencv/lama)
+│   ├── workflows.py         # реестр воркфлоу-шаблонов ComfyUI (server/workflows/*.json)
 │   ├── comfy.py             # HTTP-клиент ComfyUI (уникальные имена, семафор)
 │   ├── main.py              # create_app(), API v1 + временные алиасы /api, статика
 │   ├── requirements.txt     # runtime-пины (Python 3.12)
@@ -110,7 +111,7 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (83 теста, ~90% строк)
+make test        # pytest с покрытием (85 тестов, ~90% строк)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
 make fmt         # автоисправление ruff
 make bench       # scripts/bench_compose.py — время и пик RSS
@@ -176,6 +177,7 @@ ESLint, сборка Docker-образа со smoke-проверкой `/healthz
 | `STUDIO_DEFAULT_OWNER` | `local` | владелец сессий до этапа 2 |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | адрес ComfyUI |
 | `COMFYUI_CHECKPOINT` | пусто (первый из списка) | имя модели ComfyUI |
+| `COMFYUI_WORKFLOW` | `default` | шаблон воркфлоу (`server/workflows/*.json`) |
 | `COMFYUI_NEGATIVE` | `blurry, low quality…` | негативный промт |
 | `COMFYUI_TIMEOUT` | `240` | таймаут генерации, с |
 | `STUDIO_ENABLE_DOCS` | `false` | включить `/docs` и OpenAPI |

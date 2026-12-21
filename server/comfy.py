@@ -9,13 +9,19 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import logging
 import time
 import uuid
 from typing import Any
 
 import httpx
+from PIL import Image
 
 from .config import DEFAULT_NEGATIVE
+from .workflows import Workflow
+
+log = logging.getLogger(__name__)
 
 # Интервал опроса /history (в тестах подменяется на минимальный).
 POLL_INTERVAL = 1.0
@@ -30,12 +36,16 @@ class ComfyUI:
         negative: str = DEFAULT_NEGATIVE,
         timeout: float = 240.0,
         concurrency: int = 1,
+        workflow: Workflow | None = None,
+        workflows: dict[str, Workflow] | None = None,
     ) -> None:
         self.url = url.rstrip("/")
         self.checkpoint = checkpoint
         self.negative = negative
         self.timeout = float(timeout)
         self.client_id = str(uuid.uuid4())
+        self.workflow = workflow or Workflow()
+        self.workflows = workflows or {"default": self.workflow}
         self._cache: dict[str, Any] = {"alive": None, "ts": 0.0, "model": None}
         self._sem = asyncio.Semaphore(max(1, int(concurrency)))
 
@@ -77,6 +87,27 @@ class ComfyUI:
         j = r.json()
         return f"{j['subfolder']}/{j['name']}" if j.get("subfolder") else str(j["name"])
 
+    @staticmethod
+    def _prescale(png: bytes, resolution: int, resample: Image.Resampling) -> bytes:
+        """Уменьшает кадр под модель (resolution — максимальная сторона)."""
+        img = Image.open(io.BytesIO(png))
+        w, h = img.size
+        k = resolution / max(w, h)
+        if k >= 1:
+            return png
+        size = (max(1, round(w * k)), max(1, round(h * k)))
+        out = img.resize(size, resample)
+        buf = io.BytesIO()
+        out.save(buf, "PNG")
+        return buf.getvalue()
+
+    async def _delete_history(self, c: httpx.AsyncClient, prompt_id: str) -> None:
+        """Удаляет запись и выходные файлы SaveImage из истории ComfyUI."""
+        try:
+            await c.post(self.url + "/history", json={"delete": [prompt_id]})
+        except Exception:
+            log.debug("Не удалось очистить историю ComfyUI для %s", prompt_id, exc_info=True)
+
     async def generate(
         self,
         base_png: bytes,
@@ -105,7 +136,13 @@ class ComfyUI:
         timeout: float,
     ) -> bytes:
         model = await self.pick_model()
+        wf_cfg = self.workflow
         token = uuid.uuid4().hex
+        if wf_cfg.resolution:
+            # Модель работает в своём разрешении; результат клиент вернёт к базе.
+            base_png = self._prescale(base_png, wf_cfg.resolution, Image.Resampling.LANCZOS)
+            if mask_png:
+                mask_png = self._prescale(mask_png, wf_cfg.resolution, Image.Resampling.BILINEAR)
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=90.0)) as c:
             src_name = await self._upload(c, f"shield_src_{token}.png", base_png)
             wf: dict[str, Any] = {
@@ -125,9 +162,9 @@ class ComfyUI:
                         "latent_image": ["6", 0],
                         "seed": int(seed),
                         "steps": int(steps),
-                        "cfg": 7.0,
-                        "sampler_name": "dpmpp_2m",
-                        "scheduler": "karras",
+                        "cfg": float(wf_cfg.cfg),
+                        "sampler_name": wf_cfg.sampler,
+                        "scheduler": wf_cfg.scheduler,
                         "denoise": float(denoise),
                     },
                 },
@@ -149,7 +186,7 @@ class ComfyUI:
                         "pixels": ["2", 0],
                         "vae": ["1", 2],
                         "mask": ["3", 0],
-                        "grow_mask_by": 8,
+                        "grow_mask_by": int(wf_cfg.grow_mask_by),
                     },
                 }
             else:
@@ -158,34 +195,41 @@ class ComfyUI:
                     "inputs": {"pixels": ["2", 0], "vae": ["1", 2]},
                 }
 
-            r = await c.post(self.url + "/prompt", json={"prompt": wf, "client_id": self.client_id})
-            j = r.json()
-            if r.status_code != 200 or "prompt_id" not in j:
-                raise RuntimeError(f"ComfyUI отклонил задачу: {j.get('error', r.status_code)}")
-            pid = str(j["prompt_id"])
+            pid: str | None = None
+            try:
+                r = await c.post(
+                    self.url + "/prompt", json={"prompt": wf, "client_id": self.client_id}
+                )
+                j = r.json()
+                if r.status_code != 200 or "prompt_id" not in j:
+                    raise RuntimeError(f"ComfyUI отклонил задачу: {j.get('error', r.status_code)}")
+                pid = str(j["prompt_id"])
 
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                await asyncio.sleep(POLL_INTERVAL)
-                h = (await c.get(self.url + f"/history/{pid}")).json()
-                if pid not in h:
-                    continue
-                entry = h[pid]
-                if entry.get("status", {}).get("status_str") == "error":
-                    raise RuntimeError(
-                        "ComfyUI сообщил об ошибке генерации (проверьте лог ComfyUI)"
-                    )
-                for node_out in entry.get("outputs", {}).values():
-                    for img in node_out.get("images", []):
-                        if img.get("type") == "output":
-                            v = await c.get(
-                                self.url + "/view",
-                                params={
-                                    "filename": img["filename"],
-                                    "subfolder": img.get("subfolder", ""),
-                                    "type": "output",
-                                },
-                            )
-                            v.raise_for_status()
-                            return v.content
-            raise TimeoutError(f"ComfyUI не завершил генерацию за {int(timeout)} с")
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(POLL_INTERVAL)
+                    h = (await c.get(self.url + f"/history/{pid}")).json()
+                    if pid not in h:
+                        continue
+                    entry = h[pid]
+                    if entry.get("status", {}).get("status_str") == "error":
+                        raise RuntimeError(
+                            "ComfyUI сообщил об ошибке генерации (проверьте лог ComfyUI)"
+                        )
+                    for node_out in entry.get("outputs", {}).values():
+                        for img in node_out.get("images", []):
+                            if img.get("type") == "output":
+                                v = await c.get(
+                                    self.url + "/view",
+                                    params={
+                                        "filename": img["filename"],
+                                        "subfolder": img.get("subfolder", ""),
+                                        "type": "output",
+                                    },
+                                )
+                                v.raise_for_status()
+                                return v.content
+                raise TimeoutError(f"ComfyUI не завершил генерацию за {int(timeout)} с")
+            finally:
+                if pid:
+                    await self._delete_history(c, pid)

@@ -1,0 +1,9 @@
+{
+  "name": "flux-fill",
+  "resolution": 1024,
+  "grow_mask_by": 32,
+  "sampler": "euler",
+  "scheduler": "simple",
+  "cfg": 1.0,
+  "denoise_default": 1.0
+}
