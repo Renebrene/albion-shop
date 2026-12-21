@@ -1,0 +1,5 @@
+# GPU-профиль (LaMa): ставится только при сборке с INSTALL_LAMA=1.
+# Версии torch/torchvision подбираются под CUDA хоста (см. docs/DEPLOYMENT.md).
+torch>=2.4
+torchvision>=0.19
+simple-lama-inpainting>=0.1.2

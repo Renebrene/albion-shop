@@ -5,8 +5,10 @@
 const S = {
   sid: null, dir: null, srcW: 0, srcH: 0, replW: 0, replH: 0,
   mode: 'mask', tool: 'brush', brushSize: 48, maskOpacity: .5, dilate: 6,
-  strokes: [], quad: null, view: null,
+  strokes: [], redoStrokes: [], quad: null, view: null,
   cleaned: false, hasRepl: false, hasResult: false,
+  hist: { index: 0, total: 0, canUndo: false, canRedo: false },
+  epoch: 0,
   params: { color: 70, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100 },
   steps: 24, busy: false, guides: true, compare: false, comparePos: .5,
   hoverCorner: -1, hoverInside: false,
@@ -20,12 +22,13 @@ const coarse = matchMedia('(pointer: coarse)').matches;
 const $ = id => document.getElementById(id);
 const els = {};
 ['chipLama','chipCuda','chipComfy','chipSession','btnNew','btnExport','btnExportLabel','topProgress',
- 'toolBrush','toolEraser','btnUndo','btnClearMask','btnGuides','btnCompare','stageMeta','viewport',
+ 'toolBrush','toolEraser','btnUndo','btnRedo','btnClearMask','btnGuides','btnCompare','stageMeta','viewport',
  'dropzone','dzPick','dzBar','cvBase','cvPaint','cvUi','busy','busyLabel','busyTime','renderDot','viewBadge',
  'filmstrip','btnSourcePick','srcInfo','maskControls','promptControls','shieldHint','engineSel',
  'rngBrush','valBrush','rngDilate','valDilate','rngMaskOp','valMaskOp','btnRunMask',
  'promptText','stepMinus','stepPlus','stepsVal','rngDenoise','valDenoise','seedInput','btnSeed',
- 'btnRunPrompt','comfyHint','btnResetClean','replDrop','replThumb','replEmpty','btnReplPick','btnQuadReset',
+ 'btnRunPrompt','comfyHint','cleanHistory','btnCleanUndo','btnCleanRedo',
+ 'replDrop','replThumb','replEmpty','btnReplPick','btnQuadReset',
  'gateHint','replGate','rngColor','valColor','rngLight','valLight','rngGrain','valGrain','rngBlur','valBlur',
  'rngFeather','valFeather','rngOpacity','valOpacity','fmtSel','btnExport2','btnCleanDl','tempNote',
  'toasts','confirmBox','confirmTitle','confirmText','confirmOk','confirmCancel','fileSource','fileRepl']
@@ -44,15 +47,31 @@ const loadImg = url => new Promise((res, rej) => {
   i.onerror = () => rej(new Error('Не удалось загрузить изображение'));
   i.src = url;
 });
-async function api(path, body, method = 'POST') {
-  const r = await fetch(path, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.detail || ('HTTP ' + r.status));
-  return j;
+const inflight = new Set();
+async function api(path, body, method = 'POST', opts = {}) {
+  const ctrl = new AbortController();
+  if (opts.signal) {
+    if (opts.signal.aborted) ctrl.abort();
+    else opts.signal.addEventListener('abort', () => ctrl.abort(), { once: true });
+  }
+  inflight.add(ctrl);
+  try {
+    const r = await fetch(path, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || ('HTTP ' + r.status));
+    return j;
+  } finally {
+    inflight.delete(ctrl);
+  }
+}
+function abortInflight() {
+  for (const c of inflight) c.abort();
+  inflight.clear();
 }
 function xhrUpload(url, file, onProg) {
   return new Promise((res, rej) => {
@@ -86,15 +105,23 @@ function toast(type, msg, action) {
   function kill() { clearTimeout(timer); t.classList.add('out'); setTimeout(() => t.remove(), 260); }
 }
 const toastErr = m => { const n = Date.now(); if (n - lastErrToast > 1500) { lastErrToast = n; toast('error', m); } };
-const wrap = fn => async (...a) => { try { await fn(...a); } catch (e) { toast('error', e.message || String(e)); } };
+const wrap = fn => async (...a) => {
+  try { await fn(...a); }
+  catch (e) { if (e.name !== 'AbortError') toast('error', e.message || String(e)); }
+};
 
-let confirmCb = null;
+let confirmCb = null, confirmFocus = null;
 function showConfirm(title, text, okLabel, cb) {
   els.confirmTitle.textContent = title; els.confirmText.textContent = text;
   els.confirmOk.textContent = okLabel; confirmCb = cb;
+  confirmFocus = document.activeElement;
   els.confirmBox.hidden = false; els.confirmOk.focus();
 }
-function hideConfirm() { els.confirmBox.hidden = true; confirmCb = null; }
+function hideConfirm() {
+  els.confirmBox.hidden = true; confirmCb = null;
+  if (confirmFocus && confirmFocus.focus) confirmFocus.focus();
+  confirmFocus = null;
+}
 
 /* ═══ холсты ═══ */
 function sizeCanvases() {
@@ -118,7 +145,7 @@ function fitView() {
 function drawBase() {
   ctxB.clearRect(0, 0, V.vw, V.vh);
   const img = IMG[S.view];
-  if (!img) return;
+  if (!img) { requestUi(); return; }
   const w = V.iw * V.k, h = V.ih * V.k;
   ctxB.drawImage(img, V.ox, V.oy, w, h);
   if (S.compare && S.view === 'result' && IMG.source) {
@@ -126,6 +153,7 @@ function drawBase() {
     ctxB.save(); ctxB.beginPath(); ctxB.rect(0, 0, dx, V.vh); ctxB.clip();
     ctxB.drawImage(IMG.source, V.ox, V.oy, w, h); ctxB.restore();
   }
+  requestUi();
 }
 const paintable = () => S.view === 'source' || S.view === 'cleaned';
 function refreshPaintVis() {
@@ -150,6 +178,7 @@ function replayStrokes() {
     strokePath(ctxP, st.pts.map(p => [V.ox + p[0] * V.k, V.oy + p[1] * V.k]));
   }
   ctxP.globalCompositeOperation = 'source-over'; ctxP.globalAlpha = 1;
+  requestUi();
 }
 function maskDataURL() {
   const k = Math.min(1, 2048 / Math.max(S.srcW, S.srcH));
@@ -168,8 +197,22 @@ function maskDataURL() {
   return out.toDataURL('image/png');
 }
 
-/* ═══ UI-слой: курсор, углы, разделитель — один rAF-цикл ═══ */
+/* ═══ UI-слой: курсор, углы, разделитель — rAF только при изменениях ═══ */
 const ptr = { x: 0, y: 0, inside: false };
+let uiRaf = 0;
+function requestUi() {
+  if (!uiRaf) uiRaf = requestAnimationFrame(tickUi);
+}
+function uiAnimating() {
+  // «Марширующие муравьи» нужны только в режиме щита; в остальных режимах
+  // рисуем по требованию и не крутим rAF вхолостую.
+  return !reduced && S.mode === 'shield' && S.guides && !!S.quad && S.view !== 'replacement';
+}
+function tickUi(t) {
+  uiRaf = 0;
+  drawUi(t || 0);
+  if (uiAnimating()) requestUi();
+}
 const quadScreen = () => S.quad.map(q => [V.ox + q[0] * V.iw * V.k, V.oy + q[1] * V.ih * V.k]);
 function pointInPoly(x, y, pts) {
   let inside = false;
@@ -187,7 +230,7 @@ function drawUi(t) {
     if (S.guides) {
       ctxU.save();
       ctxU.strokeStyle = '#FFB020'; ctxU.lineWidth = 1.6;
-      ctxU.setLineDash([7, 6]); ctxU.lineDashOffset = reduced ? 0 : -(t / 45) % 13;
+      ctxU.setLineDash([7, 6]); ctxU.lineDashOffset = (reduced || S.mode !== 'shield') ? 0 : -(t / 45) % 13;
       ctxU.shadowColor = 'rgba(255,176,32,.6)'; ctxU.shadowBlur = 7;
       ctxU.beginPath(); ctxU.moveTo(pts[0][0], pts[0][1]);
       for (let i = 1; i < 4; i++) ctxU.lineTo(pts[i][0], pts[i][1]);
@@ -230,7 +273,7 @@ function drawUi(t) {
     ctxU.restore();
   }
 }
-(function tick(t) { drawUi(t || 0); requestAnimationFrame(tick); })(0);
+requestUi();
 
 /* ═══ виды и режимы ═══ */
 function setView(v) {
@@ -244,7 +287,7 @@ function setView(v) {
   }
   document.querySelectorAll('.slot').forEach(s => s.classList.toggle('active', s.dataset.view === v));
   els.btnCompare.disabled = !(v === 'result' && S.hasResult);
-  updateGates();
+  updateGates(); requestUi();
 }
 function setMode(m) {
   S.mode = m;
@@ -252,12 +295,13 @@ function setMode(m) {
   els.maskControls.hidden = m !== 'mask';
   els.promptControls.hidden = m !== 'prompt';
   els.shieldHint.hidden = m !== 'shield';
-  refreshPaintVis(); updateCursor(); updateGates();
+  refreshPaintVis(); updateCursor(); updateGates(); requestUi();
 }
 function setTool(t) {
   S.tool = t;
   els.toolBrush.classList.toggle('active', t === 'brush');
   els.toolEraser.classList.toggle('active', t === 'eraser');
+  updateCursor(); requestUi();
 }
 function setSlot(view, url) {
   const slot = document.querySelector(`.slot[data-view="${view}"]`);
@@ -266,17 +310,30 @@ function setSlot(view, url) {
   else { img.removeAttribute('src'); slot.classList.remove('has', 'active'); slot.disabled = true; }
 }
 function updateGates() {
-  const paint = paintable() && !S.busy;
-  els.btnRunMask.disabled = !(S.sid && S.strokes.length && !S.busy);
-  els.btnRunPrompt.disabled = !(S.sid && CAPS.comfyui && els.promptText.value.trim() && !S.busy);
-  els.btnUndo.disabled = els.btnClearMask.disabled = !(S.strokes.length && paint);
+  const idle = !S.busy;
+  const paint = paintable() && idle;
+  els.btnRunMask.disabled = !(S.sid && S.strokes.length && idle);
+  els.btnRunPrompt.disabled = !(S.sid && CAPS.comfyui && els.promptText.value.trim() && idle);
+  els.btnUndo.disabled = !(S.strokes.length && paint);
+  els.btnRedo.disabled = !(S.redoStrokes.length && paint);
+  els.btnClearMask.disabled = !(S.strokes.length && paint);
   els.toolBrush.disabled = els.toolEraser.disabled = !paint;
-  els.btnExport.disabled = els.btnExport2.disabled = !S.hasResult;
+  els.btnExport.disabled = els.btnExport2.disabled = !(S.hasResult && S.quad && S.hasRepl && idle && !exportBusy);
   els.btnCleanDl.disabled = !S.cleaned;
-  els.btnResetClean.hidden = !S.cleaned;
-  els.btnQuadReset.disabled = !S.hasRepl;
+  els.cleanHistory.hidden = !(S.hist.total > 0);
+  els.btnCleanUndo.disabled = !(S.hist.canUndo && idle);
+  els.btnCleanRedo.disabled = !(S.hist.canRedo && idle);
+  els.btnQuadReset.disabled = !S.hasRepl || !idle;
+  els.btnNew.disabled = !idle;
+  els.btnSourcePick.disabled = !idle;
+  els.btnReplPick.disabled = !idle;
+  els.replDrop.classList.toggle('disabled', !idle);
   els.replGate.classList.toggle('off', !S.hasRepl);
   els.gateHint.hidden = S.hasRepl;
+  els.btnExportLabel.textContent = exportBusy
+    ? 'Готовлю файл…'
+    : 'Скачать ' + (els.fmtSel.value === 'jpeg' ? 'JPEG' : 'PNG');
+  requestUi();
 }
 function updateCursor() {
   let c = 'default';
@@ -304,20 +361,31 @@ function setBusy(on, label) {
       els.busyTime.textContent = ((performance.now() - busyT0) / 1000).toFixed(1) + ' с';
     }, 100);
   } else { clearInterval(busyTimer); busyTimer = null; }
-  updateGates(); updateCursor();
+  updateGates(); updateCursor(); requestUi();
 }
 
 /* ═══ загрузка файлов ═══ */
+const FILE_MIME = /^image\/(jpeg|png|webp)$/i;
+const FILE_EXT = /\.(jpe?g|png|webp)$/i;
+function fileAllowed(f) {
+  if (!f) return false;
+  if (FILE_MIME.test(f.type || '')) return true;
+  return (!f.type || f.type === 'application/octet-stream') && FILE_EXT.test(f.name || '');
+}
 function checkFile(f) {
   if (!f) return false;
-  if (!/^image\//.test(f.type)) { toast('error', 'Нужен файл изображения (JPG, PNG, WebP…)'); return false; }
+  if (!fileAllowed(f)) { toast('error', 'Нужен файл JPG, PNG или WebP'); return false; }
   if (f.size > 40 * 1024 * 1024) { toast('error', 'Файл больше 40 МБ'); return false; }
   return true;
 }
+let uploadSeq = 0;
 const uploadSource = wrap(async f => {
+  if (S.busy) { toast('warn', 'Дождитесь завершения операции'); return; }
   if (!checkFile(f)) return;
+  const seq = ++uploadSeq;
   els.dzBar.style.width = '4%';
-  const j = await xhrUpload('/api/s', f, p => els.dzBar.style.width = (p * 100).toFixed(0) + '%');
+  const j = await xhrUpload('/api/v1/s', f, p => els.dzBar.style.width = (p * 100).toFixed(0) + '%');
+  if (seq !== uploadSeq) return;
   resetState(false);
   S.sid = j.sid; S.dir = j.dir; S.srcW = j.width; S.srcH = j.height;
   IMG.source = await loadImg(j.url);
@@ -332,11 +400,16 @@ const uploadSource = wrap(async f => {
 });
 const uploadRepl = wrap(async f => {
   if (!S.sid) { toast('warn', 'Сначала загрузите исходное фото щита'); return; }
+  if (S.busy) { toast('warn', 'Дождитесь завершения операции'); return; }
   if (!checkFile(f)) return;
+  const seq = ++uploadSeq, sid = S.sid, epoch = S.epoch;
+  cancelCompose();
   els.topProgress.style.width = '6%';
-  const j = await xhrUpload(`/api/s/${S.sid}/repl`, f, p => els.topProgress.style.width = (p * 100).toFixed(0) + '%');
+  const j = await xhrUpload(`/api/v1/s/${sid}/repl`, f, p => els.topProgress.style.width = (p * 100).toFixed(0) + '%');
+  if (seq !== uploadSeq || sid !== S.sid || epoch !== S.epoch) return;
   S.replW = j.width; S.replH = j.height; S.hasRepl = true;
   IMG.replacement = await loadImg(j.url);
+  if (seq !== uploadSeq || sid !== S.sid || epoch !== S.epoch) return;
   els.replThumb.src = j.url; els.replThumb.hidden = false; els.replEmpty.style.display = 'none';
   setSlot('replacement', j.url);
   initQuad(); setMode('shield');
@@ -352,45 +425,81 @@ function initQuad() {
 }
 
 /* ═══ композитинг (живой предпросмотр) ═══ */
-let composeTimer = 0, lastCompose = 0, reqSeq = 0;
+let composeTimer = 0, lastCompose = 0, reqSeq = 0, composeBusy = false, composePending = false, composeAbort = null;
+let exportBusy = false;
+function cancelCompose() {
+  clearTimeout(composeTimer); composeTimer = 0;
+  composePending = false; composeBusy = false;
+  reqSeq++;
+  if (composeAbort) { composeAbort.abort(); composeAbort = null; }
+  els.renderDot.hidden = true;
+}
 function scheduleCompose() {
-  if (!S.sid || !S.hasRepl || !S.quad) return;
+  if (!S.sid || !S.hasRepl || !S.quad || S.busy) return;
   els.renderDot.hidden = false;
-  clearTimeout(composeTimer);
-  const now = performance.now();
-  if (now - lastCompose > 240) { lastCompose = now; doCompose(); }
-  else composeTimer = setTimeout(() => { lastCompose = performance.now(); doCompose(); }, 150);
+  composePending = true;
+  if (composeBusy || composeTimer) return;
+  const wait = Math.max(0, 160 - (performance.now() - lastCompose));
+  composeTimer = setTimeout(() => { composeTimer = 0; doCompose(); }, wait);
 }
 async function doCompose() {
-  const seq = ++reqSeq;
+  if (composeBusy || !composePending) return;
+  if (!S.sid || !S.hasRepl || !S.quad) { composePending = false; els.renderDot.hidden = true; return; }
+  composePending = false; composeBusy = true;
+  lastCompose = performance.now();
+  const seq = ++reqSeq, epoch = S.epoch, sid = S.sid;
+  const ctrl = new AbortController(); composeAbort = ctrl;
   try {
-    const j = await api(`/api/s/${S.sid}/compose`, { quad: S.quad, params: S.params });
-    if (seq !== reqSeq) return;
+    const j = await api(`/api/v1/s/${sid}/compose`, { quad: S.quad, params: S.params }, 'POST', { signal: ctrl.signal });
+    if (seq !== reqSeq || epoch !== S.epoch || sid !== S.sid) return;
     const img = await loadImg(j.url);
-    if (seq !== reqSeq) return;
+    if (seq !== reqSeq || epoch !== S.epoch || sid !== S.sid) return;
     IMG.result = img; S.hasResult = true;
     setSlot('result', j.url);
     setView('result'); flash(); updateGates();
-  } catch (e) { if (seq === reqSeq) toastErr(e.message); }
-  finally { if (seq === reqSeq) els.renderDot.hidden = true; }
+  } catch (e) {
+    if (e.name !== 'AbortError' && seq === reqSeq && epoch === S.epoch) toastErr(e.message);
+  } finally {
+    if (epoch === S.epoch) {
+      if (seq === reqSeq) { composeBusy = false; composeAbort = null; }
+      if (composePending) doCompose();
+      else if (!composeBusy) els.renderDot.hidden = true;
+    }
+  }
 }
 
-/* ═══ удаление объектов ═══ */
+/* ═══ удаление объектов и история очистки ═══ */
+function applyHistory(j) {
+  S.hist = {
+    index: Number.isFinite(j.index) ? j.index : S.hist.index,
+    total: Number.isFinite(j.total) ? j.total : S.hist.total,
+    canUndo: !!j.can_undo, canRedo: !!j.can_redo,
+  };
+  updateGates();
+}
 const runMask = wrap(async () => {
-  if (!S.strokes.length) return;
+  if (!S.strokes.length || S.busy) return;
   const engine = els.engineSel.value;
+  const epoch = S.epoch, sid = S.sid;
+  cancelCompose();
   setBusy(true, engine === 'lama' ? 'Удаляю объекты · LaMa…' : 'Удаляю объекты · OpenCV…');
   try {
-    const j = await api(`/api/s/${S.sid}/inpaint`, { mask: maskDataURL(), engine, dilate: S.dilate });
+    const j = await api(`/api/v1/s/${sid}/inpaint`, { mask: maskDataURL(), engine, dilate: S.dilate });
+    if (epoch !== S.epoch || sid !== S.sid) return;
     IMG.cleaned = await loadImg(j.url);
-    S.cleaned = true; S.strokes = []; replayStrokes();
+    if (epoch !== S.epoch || sid !== S.sid) return;
+    S.cleaned = true; S.strokes = []; S.redoStrokes = []; replayStrokes();
+    applyHistory(j);
     setSlot('cleaned', j.url); setView('cleaned');
     toast('success', `Готово за ${(j.ms / 1000).toFixed(1)} с · ${j.engine === 'lama' ? 'LaMa' : 'OpenCV'}`);
     if (j.note) toast('warn', j.note);
     if (S.hasRepl) scheduleCompose();
-  } finally { setBusy(false); }
+  } finally { if (epoch === S.epoch) setBusy(false); }
 });
 const runPrompt = wrap(async () => {
+  if (S.busy) return;
+  const epoch = S.epoch, sid = S.sid;
+  cancelCompose();
   setBusy(true, 'Генерирую в ComfyUI… это может занять пару минут');
   try {
     const body = {
@@ -398,26 +507,37 @@ const runPrompt = wrap(async () => {
       denoise: +els.rngDenoise.value / 100, seed: +els.seedInput.value || 0,
       dilate: S.dilate, mask: S.strokes.length ? maskDataURL() : null,
     };
-    const j = await api(`/api/s/${S.sid}/inpaint-prompt`, body);
+    const j = await api(`/api/v1/s/${sid}/inpaint-prompt`, body);
+    if (epoch !== S.epoch || sid !== S.sid) return;
     IMG.cleaned = await loadImg(j.url);
-    S.cleaned = true; S.strokes = []; replayStrokes();
+    if (epoch !== S.epoch || sid !== S.sid) return;
+    S.cleaned = true; S.strokes = []; S.redoStrokes = []; replayStrokes();
+    applyHistory(j);
     setSlot('cleaned', j.url); setView('cleaned');
     toast('success', `ComfyUI готово за ${(j.ms / 1000).toFixed(0)} с`);
     if (S.hasRepl) scheduleCompose();
-  } finally { setBusy(false); }
+  } finally { if (epoch === S.epoch) setBusy(false); }
 });
-const resetClean = wrap(async () => {
-  await api(`/api/s/${S.sid}/clean-reset`);
-  S.cleaned = false; delete IMG.cleaned;
-  setSlot('cleaned', null); setView('source');
-  if (S.hasRepl) scheduleCompose();
-  toast('info', 'Очистка сброшена', { label: 'Вернуть', fn: wrap(async () => {
-    const j = await api(`/api/s/${S.sid}/clean-undo`);
-    IMG.cleaned = await loadImg(j.url);
-    S.cleaned = true; setSlot('cleaned', j.url); setView('cleaned');
+const cleanStep = wrap(async kind => {
+  if (!S.sid || S.busy) return;
+  const epoch = S.epoch, sid = S.sid;
+  cancelCompose();
+  setBusy(true, kind === 'undo' ? 'Отменяю очистку…' : 'Возвращаю очистку…');
+  try {
+    const j = await api(`/api/v1/s/${sid}/${kind === 'undo' ? 'undo-clean' : 'redo-clean'}`);
+    if (epoch !== S.epoch || sid !== S.sid) return;
+    if (j.cleaned) {
+      IMG.cleaned = await loadImg(j.url);
+      if (epoch !== S.epoch || sid !== S.sid) return;
+      S.cleaned = true; setSlot('cleaned', j.url);
+    } else {
+      delete IMG.cleaned; S.cleaned = false; setSlot('cleaned', null);
+    }
+    applyHistory(j);
+    setView(j.cleaned ? 'cleaned' : 'source');
     if (S.hasRepl) scheduleCompose();
-    toast('success', 'Очистка восстановлена');
-  })});
+    toast('info', kind === 'undo' ? 'Очистка отменена' : 'Очистка возвращена');
+  } finally { if (epoch === S.epoch) setBusy(false); }
 });
 
 /* ═══ указатель: маска / углы / разделитель ═══ */
@@ -445,6 +565,7 @@ els.cvUi.addEventListener('pointerdown', e => {
   }
   if (S.mode !== 'shield' && paintable()) {
     const tool = e.button === 2 ? 'eraser' : S.tool;
+    S.redoStrokes = [];
     S.strokes.push({ tool, size: S.brushSize, pts: [[p.ix, p.iy]] });
     drag = { type: 'paint', id: e.pointerId };
     replayStrokes(); updateGates();
@@ -510,11 +631,22 @@ bindRange(els.rngDenoise, els.valDenoise, v => v + '%', () => {});
    bindRange(els[rid], els[oid], fmt, v => { S.params[key] = v; scheduleCompose(); }));
 
 /* ═══ прочие контролы ═══ */
+function undoStroke() {
+  if (!S.strokes.length || S.busy) return;
+  S.redoStrokes.push(S.strokes.pop());
+  replayStrokes(); updateGates();
+}
+function redoStroke() {
+  if (!S.redoStrokes.length || S.busy) return;
+  S.strokes.push(S.redoStrokes.pop());
+  replayStrokes(); updateGates();
+}
 document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setMode(t.dataset.mode)));
 els.toolBrush.addEventListener('click', () => setTool('brush'));
 els.toolEraser.addEventListener('click', () => setTool('eraser'));
-els.btnUndo.addEventListener('click', () => { S.strokes.pop(); replayStrokes(); updateGates(); });
-els.btnClearMask.addEventListener('click', () => { S.strokes = []; replayStrokes(); updateGates(); });
+els.btnUndo.addEventListener('click', undoStroke);
+els.btnRedo.addEventListener('click', redoStroke);
+els.btnClearMask.addEventListener('click', () => { S.strokes = []; S.redoStrokes = []; replayStrokes(); updateGates(); });
 els.btnGuides.addEventListener('click', () => { S.guides = !S.guides; els.btnGuides.classList.toggle('active', S.guides); });
 els.btnCompare.addEventListener('click', () => {
   if (S.view !== 'result') return;
@@ -522,7 +654,8 @@ els.btnCompare.addEventListener('click', () => {
 });
 els.btnRunMask.addEventListener('click', runMask);
 els.btnRunPrompt.addEventListener('click', runPrompt);
-els.btnResetClean.addEventListener('click', resetClean);
+els.btnCleanUndo.addEventListener('click', () => cleanStep('undo'));
+els.btnCleanRedo.addEventListener('click', () => cleanStep('redo'));
 els.promptText.addEventListener('input', updateGates);
 els.stepMinus.addEventListener('click', () => { S.steps = clamp(S.steps - 2, 4, 60); els.stepsVal.textContent = S.steps; });
 els.stepPlus.addEventListener('click', () => { S.steps = clamp(S.steps + 2, 4, 60); els.stepsVal.textContent = S.steps; });
@@ -535,18 +668,51 @@ els.engineSel.addEventListener('change', () => {
 els.fmtSel.addEventListener('change', () => {
   els.btnExportLabel.textContent = 'Скачать ' + (els.fmtSel.value === 'jpeg' ? 'JPEG' : 'PNG');
 });
-function doExport() {
-  if (!S.hasResult) return;
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = `/api/s/${S.sid}/export?fmt=${els.fmtSel.value}`; a.download = '';
+  a.href = url; a.download = name || 'shield.png';
   document.body.appendChild(a); a.click(); a.remove();
-  toast('success', 'Экспорт в полном разрешении запущен');
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
 }
+function filenameFrom(r, fallback) {
+  const cd = r.headers.get('content-disposition') || '';
+  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+  return m ? decodeURIComponent(m[1]) : fallback;
+}
+/* Экспорт — stateless POST: сервер рендерит именно текущие quad/params,
+   а не «последнее сохранённое» состояние сессии. */
+const doExport = wrap(async () => {
+  if (!S.hasResult || !S.quad || !S.hasRepl || exportBusy || S.busy) return;
+  const epoch = S.epoch, sid = S.sid, fmt = els.fmtSel.value;
+  exportBusy = true; updateGates();
+  try {
+    const r = await fetch(`/api/v1/s/${sid}/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quad: S.quad, params: S.params, fmt, base: 'current' }),
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw new Error(j.detail || ('HTTP ' + r.status));
+    }
+    if (epoch !== S.epoch || sid !== S.sid) return;
+    const blob = await r.blob();
+    if (epoch !== S.epoch || sid !== S.sid) return;
+    const fallback = `shield_${sid}.${fmt === 'jpeg' ? 'jpg' : 'png'}`;
+    downloadBlob(blob, filenameFrom(r, fallback));
+    const ms = r.headers.get('x-render-ms');
+    toast('success', 'Экспорт готов' + (ms ? ` · рендер ${(ms / 1000).toFixed(1)} с` : ''));
+  } finally {
+    exportBusy = false; updateGates();
+  }
+});
 els.btnExport.addEventListener('click', doExport);
 els.btnExport2.addEventListener('click', doExport);
 els.btnCleanDl.addEventListener('click', () => {
+  if (!S.sid || !S.cleaned) return;
   const a = document.createElement('a');
-  a.href = `/api/s/${S.sid}/export-cleaned`; a.download = '';
+  a.href = `/api/v1/s/${S.sid}/export-cleaned`; a.download = '';
   document.body.appendChild(a); a.click(); a.remove();
 });
 document.querySelectorAll('.slot').forEach(s => s.addEventListener('click', () => {
@@ -591,14 +757,26 @@ window.addEventListener('paste', e => {
 /* ═══ клавиатура ═══ */
 window.addEventListener('keydown', e => {
   if (!els.confirmBox.hidden) {
-    if (e.key === 'Escape') hideConfirm();
-    if (e.key === 'Enter' && confirmCb) { const cb = confirmCb; hideConfirm(); cb(); }
+    if (e.key === 'Escape') { e.preventDefault(); hideConfirm(); return; }
+    if (e.key === 'Tab') {
+      const f = [els.confirmCancel, els.confirmOk];
+      const i = f.indexOf(document.activeElement);
+      e.preventDefault();
+      f[(i + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
+      return;
+    }
+    if (e.key === 'Enter' && confirmCb) { e.preventDefault(); const cb = confirmCb; hideConfirm(); cb(); }
     return;
   }
   if (e.target.closest('input,textarea,select')) return;
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-    e.preventDefault(); if (S.strokes.length) { S.strokes.pop(); replayStrokes(); updateGates(); } return;
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  if (mod && key === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) redoStroke(); else undoStroke();
+    return;
   }
+  if (mod && key === 'y') { e.preventDefault(); redoStroke(); return; }
   const k = e.key.toLowerCase();
   if (k === 'b' || k === 'и') setTool('brush');
   if (k === 'e' || k === 'у') setTool('eraser');
@@ -610,8 +788,14 @@ window.addEventListener('keydown', e => {
 
 /* ═══ новая сессия ═══ */
 function resetState(full) {
+  S.epoch++;
+  abortInflight();
+  cancelCompose();
+  exportBusy = false;
   S.sid = S.dir = null; S.srcW = S.srcH = S.replW = S.replH = 0;
-  S.strokes = []; S.quad = null; S.cleaned = S.hasRepl = S.hasResult = false;
+  S.strokes = []; S.redoStrokes = []; S.quad = null;
+  S.cleaned = S.hasRepl = S.hasResult = false;
+  S.hist = { index: 0, total: 0, canUndo: false, canRedo: false };
   S.compare = false; S.hoverCorner = -1; S.hoverInside = false;
   for (const k of Object.keys(IMG)) delete IMG[k];
   ['source', 'cleaned', 'replacement', 'result'].forEach(v => setSlot(v, null));
@@ -643,7 +827,7 @@ els.confirmBox.addEventListener('click', e => { if (e.target === els.confirmBox)
 
 /* ═══ возможности сервера ═══ */
 const applyCaps = wrap(async (force) => {
-  const j = await api('/api/caps' + (force ? '?force=1' : null), null, 'GET');
+  const j = await api('/api/v1/caps' + (force ? '?force=1' : ''), null, 'GET');
   Object.assign(CAPS, j);
   els.chipLama.className = 'chip ' + (j.lama ? 'ok' : 'off');
   els.chipCuda.className = 'chip ' + (j.cuda ? 'ok' : 'off');
@@ -651,9 +835,15 @@ const applyCaps = wrap(async (force) => {
   els.chipComfy.title = j.comfyui ? ('ComfyUI: ' + (j.comfyui_model || 'модель не найдена')) : ('Недоступен: ' + j.comfyui_url);
   els.engineSel.querySelector('option[value="lama"]').disabled = !j.lama;
   if (!j.lama && els.engineSel.value === 'lama') els.engineSel.value = 'opencv';
-  els.comfyHint.innerHTML = j.comfyui
-    ? `ComfyUI подключён · модель: <b>${j.comfyui_model || '—'}</b>. Маска уточняет область.`
-    : 'Нужен запущенный ComfyUI (env <b>COMFYUI_URL</b>). Режим маски работает без него.';
+  const hint = (parts) => {
+    els.comfyHint.replaceChildren(...parts.map(p =>
+      typeof p === 'string' ? document.createTextNode(p) : Object.assign(document.createElement(p.tag), { textContent: p.text })));
+  };
+  if (j.comfyui) {
+    hint(['ComfyUI подключён · модель: ', { tag: 'b', text: j.comfyui_model || '—' }, '. Маска уточняет область.']);
+  } else {
+    hint(['Нужен запущенный ComfyUI (env ', { tag: 'b', text: 'COMFYUI_URL' }, '). Режим маски работает без него.']);
+  }
   updateGates();
   if (force) toast('info', `LaMa: ${j.lama ? 'да' : 'нет'} · CUDA: ${j.cuda ? 'да' : 'нет'} · ComfyUI: ${j.comfyui ? 'да' : 'нет'}`);
 });

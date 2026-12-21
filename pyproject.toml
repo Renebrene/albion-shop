@@ -1,0 +1,67 @@
+[project]
+name = "albion-shop"
+version = "0.1.0"
+description = "Щит·Студия — удаление объектов и замена рекламы на щитах (проект «Фотомонтаж»)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.168.4",
+    "uvicorn[standard]==0.58.0",
+    "python-multipart==0.0.37",
+    "numpy==2.5.5",
+    "opencv-python-headless==5.0.0.93",
+    "pillow==13.0.0",
+    "httpx==0.29.0",
+    "pydantic-settings==2.16.4",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["temp", "web", "node_modules"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "C4", "SIM"]
+ignore = [
+    "E501",   # длину строк контролирует format
+    "B008",   # Depends/File(...) в сигнатурах FastAPI — норма
+    "SIM108", # тернарники не всегда читаемее
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011"]
+
+[tool.ruff.format]
+quote-style = "double"
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.12"
+packages = ["server"]
+plugins = ["pydantic.mypy"]
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_optional = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+filterwarnings = ["error::DeprecationWarning:server.*"]
+
+[tool.coverage.run]
+source = ["server"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]

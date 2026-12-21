@@ -1,4 +1,5 @@
 # GPU-оверлей: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+# Требует NVIDIA Container Toolkit; кэш весов LaMa/torch хранится в named volume.
 services:
   studio:
     build:
@@ -6,8 +7,10 @@ services:
         INSTALL_LAMA: "1"
     environment:
       NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      HOME: /app
     volumes:
-      - lama-cache:/root/.cache
+      - lama-cache:/app/.cache
     deploy:
       resources:
         reservations:

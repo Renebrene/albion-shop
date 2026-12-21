@@ -2,6 +2,8 @@
 
 Поля называются так же, как переменные окружения, чтобы pydantic-settings
 читал их напрямую (STUDIO_TEMP, STUDIO_PREVIEW, COMFYUI_URL, ...).
+Все экземпляры приложения получают собственный Settings через create_app(),
+поэтому тесты и несколько процессов/воркеров не делят глобальные константы.
 """
 
 from __future__ import annotations
@@ -31,12 +33,20 @@ class Settings(BaseSettings):
     STUDIO_MAX_SIDE: int = Field(4096, ge=512, le=8192)
     STUDIO_PREVIEW: int = Field(1400, ge=256, le=4096)
     STUDIO_HISTORY_LIMIT: int = Field(10, ge=1, le=50)
+    STUDIO_LAMA_SIDE: int = Field(2048, ge=512, le=4096)
+    STUDIO_MAX_JSON_MB: int = Field(16, ge=1, le=256)
 
-    # --- конкурентность ---
+    # --- конкурентность / многоклиентность ---
     # Сколько тяжёлых композитов (preview/export) считается одновременно.
     STUDIO_COMPOSE_CONCURRENCY: int = Field(2, ge=1, le=32)
+    # Сколько операций удаления объектов считается одновременно (LaMa внутри
+    # дополнительно сериализуется собственной блокировкой GPU).
+    STUDIO_INPAINT_CONCURRENCY: int = Field(2, ge=1, le=32)
     # Сколько задач одновременно отправляется в ComfyUI (GPU-нагрузка).
     STUDIO_COMFY_CONCURRENCY: int = Field(1, ge=1, le=8)
+    # Владелец сессий в локальном режиме (без аутентификации). При появлении
+    # пользователей в этапе 2 заменяется реальным owner_id.
+    STUDIO_DEFAULT_OWNER: str = "local"
 
     # --- ComfyUI ---
     COMFYUI_URL: str = "http://127.0.0.1:8188"
@@ -46,7 +56,12 @@ class Settings(BaseSettings):
 
     # --- прочее ---
     STUDIO_ENABLE_DOCS: bool = False
+    STUDIO_LOG_LEVEL: str = "INFO"
 
     @property
     def max_upload_bytes(self) -> int:
         return int(self.STUDIO_MAX_UPLOAD_MB) * 1024 * 1024
+
+    @property
+    def max_json_bytes(self) -> int:
+        return int(self.STUDIO_MAX_JSON_MB) * 1024 * 1024

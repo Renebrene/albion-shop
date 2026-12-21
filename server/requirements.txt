@@ -1,7 +1,10 @@
-fastapi>=0.115
-uvicorn[standard]>=0.30
-python-multipart>=0.0.9
-numpy>=1.26,<3
-opencv-python-headless>=4.9
-pillow>=10.3
-httpx>=0.27
+# Точные версии runtime-зависимостей (проверено: Python 3.12, Linux x86_64).
+# Обновление: поднять версию, прогнать `make check` и бенчмарк, зафиксировать здесь.
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+python-multipart==0.0.37
+numpy==2.5.5
+opencv-python-headless==5.0.0.93
+pillow==13.0.0
+httpx==0.29.0
+pydantic-settings==2.16.4

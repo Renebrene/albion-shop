@@ -1,0 +1,14 @@
+{
+  "name": "albion-shop-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Линтер фронтенда «Щит·Студия» (без сборщика, статика отдаётся FastAPI)",
+  "scripts": {
+    "lint": "eslint web/app.js",
+    "check": "node --check web/app.js"
+  },
+  "devDependencies": {
+    "eslint": "9.39.5",
+    "globals": "17.15.0"
+  }
+}

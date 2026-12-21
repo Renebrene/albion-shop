@@ -5,13 +5,27 @@ services:
       args:
         INSTALL_LAMA: "0"
     ports:
-      - "8000:8000"
+      # По умолчанию только localhost. Для доступа из LAN за reverse proxy
+      # задайте STUDIO_BIND=0.0.0.0 (см. docs/DEPLOYMENT.md).
+      - "${STUDIO_BIND:-127.0.0.1}:8000:8000"
     environment:
       STUDIO_TEMP: /app/temp
       STUDIO_PREVIEW: "1400"
+      STUDIO_COMPOSE_CONCURRENCY: "2"
+      STUDIO_INPAINT_CONCURRENCY: "2"
+      STUDIO_COMFY_CONCURRENCY: "1"
       COMFYUI_URL: ${COMFYUI_URL:-http://host.docker.internal:8188}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./temp:/app/temp
+      - studio-temp:/app/temp
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  studio-temp:
