@@ -1,0 +1,20 @@
+# GPU-оверлей: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+services:
+  studio:
+    build:
+      args:
+        INSTALL_LAMA: "1"
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+    volumes:
+      - lama-cache:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  lama-cache:

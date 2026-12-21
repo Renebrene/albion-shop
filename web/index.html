@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Щит·Студия — замена рекламы на щите</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='4' y='5' width='24' height='14' rx='2' fill='%23FFB020'/%3E%3Crect x='14' y='19' width='4' height='9' fill='%23FF6A00'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700;900&family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="bg-aurora" aria-hidden="true"></div>
+<div class="bg-grain" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
+      <rect x="5" y="6" width="30" height="18" rx="3" fill="none" stroke="#FFB020" stroke-width="2.5"/>
+      <rect x="9" y="10" width="22" height="10" rx="1.5" fill="#FF6A00" opacity=".85"/>
+      <path d="M20 24v10M13 34h14" stroke="#22D3EE" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="31" cy="9" r="3" fill="#FF3D8A"/>
+    </svg>
+    <div class="brand-text">
+      <h1>ЩИТ·СТУДИЯ</h1>
+      <span>замена рекламы · ретушь · композитинг</span>
+    </div>
+  </div>
+  <div class="chips">
+    <button class="chip" id="chipLama" title="Движок LaMa"><i class="dot"></i>LaMa</button>
+    <button class="chip" id="chipCuda" title="GPU доступна"><i class="dot"></i>CUDA</button>
+    <button class="chip" id="chipComfy" title="Бэкенд текстового промта"><i class="dot"></i>ComfyUI</button>
+    <span class="chip session mono" id="chipSession" hidden></span>
+  </div>
+  <div class="top-actions">
+    <button class="btn ghost" id="btnNew">Новая сессия</button>
+    <button class="btn primary" id="btnExport" disabled>
+      <svg viewBox="0 0 16 16"><path d="M8 2v8m0 0l-3-3m3 3l3-3M3 13h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span id="btnExportLabel">Скачать PNG</span>
+    </button>
+  </div>
+  <div class="topline" id="topProgress"></div>
+</header>
+
+<main class="workbench">
+  <section class="stage-col">
+    <div class="stage-toolbar">
+      <div class="tabs" role="tablist" aria-label="Режим">
+        <button class="tab active" data-mode="mask" role="tab">
+          <svg viewBox="0 0 16 16"><path d="M2 14c2 0 3-1 3-3l7-7 2 2-7 7c-2 0-3 1-5 1z" fill="currentColor"/></svg>Маска
+        </button>
+        <button class="tab" data-mode="prompt" role="tab">
+          <svg viewBox="0 0 16 16"><path d="M8 1l1.6 4.4L14 7l-4.4 1.6L8 13l-1.6-4.4L2 7l4.4-1.6z" fill="currentColor"/></svg>Промт
+        </button>
+        <button class="tab" data-mode="shield" role="tab">
+          <svg viewBox="0 0 16 16"><path d="M3 5l10-2 1 8-10 2z" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="3" cy="5" r="1.6" fill="currentColor"/><circle cx="13" cy="3" r="1.6" fill="currentColor"/><circle cx="14" cy="11" r="1.6" fill="currentColor"/><circle cx="4" cy="13" r="1.6" fill="currentColor"/></svg>Щит
+        </button>
+      </div>
+      <div class="stage-tools">
+        <button class="tool active" id="toolBrush" title="Кисть (B)"><svg viewBox="0 0 16 16"><path d="M2 14c2 0 3-1 3-3l7-7 2 2-7 7c-2 0-3 1-5 1z" fill="currentColor"/></svg></button>
+        <button class="tool" id="toolEraser" title="Ластик (E) · также правая кнопка мыши"><svg viewBox="0 0 16 16"><path d="M6 13L2 9l7-7 5 5-6 6H6z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M5 13h9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+        <button class="tool" id="btnUndo" title="Отменить штрих (Ctrl+Z)" disabled><svg viewBox="0 0 16 16"><path d="M6 3L2 7l4 4M2 7h7a5 5 0 015 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="tool" id="btnClearMask" title="Очистить маску" disabled><svg viewBox="0 0 16 16"><path d="M3 4h10M6 4V2h4v2M5 4l1 10h4l1-10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <span class="vsep"></span>
+        <button class="tool toggle active" id="btnGuides" title="Направляющие щита"><svg viewBox="0 0 16 16"><path d="M1 5h14M1 11h14M5 1v14M11 1v14" stroke="currentColor" stroke-width="1.3"/></svg></button>
+        <button class="tool toggle" id="btnCompare" title="До / После" disabled><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 3v10" stroke="currentColor" stroke-width="1.5"/><path d="M4.5 8h1.5M10 8h1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+      </div>
+      <div class="stage-meta mono" id="stageMeta">—</div>
+    </div>
+
+    <div class="viewport" id="viewport">
+      <canvas id="cvBase" aria-hidden="true"></canvas>
+      <canvas id="cvPaint" aria-hidden="true"></canvas>
+      <canvas id="cvUi" aria-label="Холст редактора: рисуйте маску или тяните углы щита"></canvas>
+
+      <div class="dropzone" id="dropzone">
+        <svg class="dz-art" viewBox="0 0 220 150" aria-hidden="true">
+          <defs>
+            <linearGradient id="dzg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#FFB020"/><stop offset="1" stop-color="#FF6A00"/>
+            </linearGradient>
+          </defs>
+          <ellipse class="dz-glow" cx="110" cy="62" rx="95" ry="46" fill="#FFB020" opacity=".08"/>
+          <rect x="40" y="22" width="140" height="76" rx="6" fill="#131826" stroke="#2A3350" stroke-width="2"/>
+          <rect x="50" y="32" width="120" height="56" rx="3" fill="url(#dzg)" opacity=".9"/>
+          <path d="M60 76l24-22 18 14 22-26 26 34" fill="none" stroke="#0B0E14" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" opacity=".55"/>
+          <circle cx="76" cy="46" r="7" fill="#0B0E14" opacity=".45"/>
+          <path d="M110 98v34M84 132h52" stroke="#2A3350" stroke-width="5" stroke-linecap="round"/>
+          <path d="M28 18c14 8 18 20 12 34M192 14c-12 10-14 24-8 36" stroke="#7CE38B" stroke-width="3" fill="none" stroke-linecap="round" opacity=".7"/>
+          <path d="M14 40h192" stroke="#22D3EE" stroke-width="1.6" opacity=".55"/>
+          <path d="M46 26l128-6 8 66-128 8z" fill="none" stroke="#FF3D8A" stroke-width="1.6" stroke-dasharray="5 5" opacity=".9"/>
+        </svg>
+        <h2>Перетащите фото щита сюда</h2>
+        <p>JPG · PNG · WebP · до 40 МБ · или <b>Ctrl+V</b> из буфера обмена</p>
+        <button class="btn primary big" id="dzPick">Выбрать фото</button>
+        <div class="dz-bar"><i id="dzBar"></i></div>
+      </div>
+
+      <div class="busy" id="busy" hidden>
+        <div class="spin" aria-hidden="true"></div>
+        <div class="busy-label" id="busyLabel">Обработка…</div>
+        <div class="mono busy-time" id="busyTime">0.0 с</div>
+      </div>
+      <div class="render-dot" id="renderDot" hidden title="Рендер предпросмотра"></div>
+      <div class="viewbadge mono" id="viewBadge" hidden>ИСХОДНИК</div>
+    </div>
+
+    <div class="filmstrip" id="filmstrip">
+      <button class="slot" data-view="source" disabled><span class="slot-img"><img alt="Исходник"><i class="slot-empty">1</i></span><span class="slot-label">Исходник</span></button>
+      <button class="slot" data-view="cleaned" disabled><span class="slot-img"><img alt="Очищено"><i class="slot-empty">2</i></span><span class="slot-label">Очищено</span></button>
+      <button class="slot" data-view="replacement" disabled><span class="slot-img"><img alt="Замена"><i class="slot-empty">3</i></span><span class="slot-label">Замена</span></button>
+      <button class="slot" data-view="result" disabled><span class="slot-img"><img alt="Результат"><i class="slot-empty">4</i></span><span class="slot-label">Результат</span></button>
+    </div>
+    <div class="hints mono"><span><b>B</b> кисть</span><span><b>E</b> ластик</span><span><b>[ ]</b> размер</span><span><b>Ctrl+Z</b> отмена</span><span><b>Ctrl+V</b> вставить фото</span><span><b>ПКМ</b> стирает</span></div>
+  </section>
+
+  <aside class="panel" id="panel">
+    <section class="psec">
+      <header><i>01</i><h3>Источник</h3></header>
+      <div class="row">
+        <button class="btn ghost" id="btnSourcePick">Заменить фото</button>
+        <span class="info mono" id="srcInfo">—</span>
+      </div>
+    </section>
+
+    <section class="psec">
+      <header><i>02</i><h3>Удаление объектов</h3></header>
+
+      <div id="maskControls">
+        <label class="ctl">
+          <span class="ctl-name">Движок</span>
+          <select id="engineSel">
+            <option value="opencv">OpenCV · быстрый</option>
+            <option value="lama">LaMa · нейросеть</option>
+          </select>
+        </label>
+        <label class="ctl"><span class="ctl-name">Кисть <output id="valBrush">48 px</output></span>
+          <input type="range" id="rngBrush" min="4" max="200" step="1" value="48"></label>
+        <label class="ctl"><span class="ctl-name">Расширение маски <output id="valDilate">6 px</output></span>
+          <input type="range" id="rngDilate" min="0" max="30" step="1" value="6"></label>
+        <label class="ctl"><span class="ctl-name">Видимость маски <output id="valMaskOp">50%</output></span>
+          <input type="range" id="rngMaskOp" min="10" max="90" step="1" value="50"></label>
+        <button class="btn primary wide" id="btnRunMask" disabled>Убрать объекты</button>
+        <p class="note">Закрасьте ветки — провода, не попавшие в маску, останутся нетронутыми.</p>
+      </div>
+
+      <div id="promptControls" hidden>
+        <textarea id="promptText" rows="3" placeholder="remove tree branches, keep the wires, photorealistic (лучше на английском)"></textarea>
+        <div class="ctl-row">
+          <div class="ctl stepper"><span class="ctl-name">Шаги</span>
+            <div class="step"><button id="stepMinus" aria-label="Меньше шагов">−</button><b class="mono" id="stepsVal">24</b><button id="stepPlus" aria-label="Больше шагов">+</button></div>
+          </div>
+          <label class="ctl grow"><span class="ctl-name">Сила <output id="valDenoise">85%</output></span>
+            <input type="range" id="rngDenoise" min="30" max="100" step="1" value="85"></label>
+        </div>
+        <div class="ctl seed-row"><span class="ctl-name">Seed</span>
+          <input type="number" id="seedInput" class="mono" min="0" max="4294967295" value="123456789">
+          <button class="tool" id="btnSeed" title="Случайный seed"><svg viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="5.5" cy="5.5" r="1.2" fill="currentColor"/><circle cx="10.5" cy="10.5" r="1.2" fill="currentColor"/><circle cx="10.5" cy="5.5" r="1.2" fill="currentColor"/><circle cx="5.5" cy="10.5" r="1.2" fill="currentColor"/></svg></button>
+        </div>
+        <button class="btn primary wide" id="btnRunPrompt" disabled>Убрать по промту</button>
+        <p class="note" id="comfyHint">Проверяю ComfyUI…</p>
+      </div>
+
+      <p class="note" id="shieldHint" hidden>Тяните <b>углы</b> — вставка повторяет перспективу щита. Тяните <b>внутри</b> — перенос всей области.</p>
+      <button class="btn ghost danger wide" id="btnResetClean" hidden>Сбросить очистку</button>
+    </section>
+
+    <section class="psec">
+      <header><i>03</i><h3>Замена и цвет</h3><span class="live mono" id="liveBadge">live</span></header>
+      <div class="repl-drop" id="replDrop" tabindex="0" role="button" aria-label="Загрузить фото для замены">
+        <img id="replThumb" alt="Фото для замены" hidden>
+        <div class="repl-empty" id="replEmpty">
+          <svg viewBox="0 0 20 20"><rect x="2" y="4" width="16" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="7" cy="8.5" r="1.6" fill="currentColor"/><path d="M4 14l4.5-4 3 2.5L15 9l3 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+          <span>Фото для вставки на щит<br><small>клик или перетащите</small></span>
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn ghost" id="btnReplPick">Выбрать файл</button>
+        <button class="btn ghost" id="btnQuadReset" disabled>Сбросить углы</button>
+      </div>
+      <p class="note gate-hint" id="gateHint">Загрузите фото замены — появятся живые регуляторы.</p>
+      <div class="gated off" id="replGate">
+        <label class="ctl"><span class="ctl-name">Цвет сцены <output id="valColor">70%</output></span>
+          <input type="range" id="rngColor" min="0" max="100" step="1" value="70"></label>
+        <label class="ctl"><span class="ctl-name">Освещение щита <output id="valLight">55%</output></span>
+          <input type="range" id="rngLight" min="0" max="100" step="1" value="55"></label>
+        <label class="ctl"><span class="ctl-name">Зерно плёнки <output id="valGrain">30%</output></span>
+          <input type="range" id="rngGrain" min="0" max="100" step="1" value="30"></label>
+        <label class="ctl"><span class="ctl-name">Размытие <output id="valBlur">0.6 px</output></span>
+          <input type="range" id="rngBlur" min="0" max="4" step="0.1" value="0.6"></label>
+        <label class="ctl"><span class="ctl-name">Растушёвка края <output id="valFeather">6 px</output></span>
+          <input type="range" id="rngFeather" min="0" max="30" step="1" value="6"></label>
+        <label class="ctl"><span class="ctl-name">Непрозрачность <output id="valOpacity">100%</output></span>
+          <input type="range" id="rngOpacity" min="0" max="100" step="1" value="100"></label>
+      </div>
+    </section>
+
+    <section class="psec">
+      <header><i>04</i><h3>Экспорт</h3></header>
+      <label class="ctl"><span class="ctl-name">Формат</span>
+        <select id="fmtSel"><option value="png">PNG · без потерь</option><option value="jpeg">JPEG · 95%</option></select></label>
+      <button class="btn primary wide" id="btnExport2" disabled>Скачать результат</button>
+      <button class="btn ghost wide" id="btnCleanDl" disabled>Скачать очищенное фото</button>
+      <p class="note mono" id="tempNote">Сессии сохраняются в temp/&lt;дата-время&gt;</p>
+    </section>
+  </aside>
+</main>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<div class="confirm" id="confirmBox" hidden>
+  <div class="ccard">
+    <h3 id="confirmTitle">Начать новую сессию?</h3>
+    <p id="confirmText">Файлы текущей сессии останутся на диске в temp.</p>
+    <div class="row end">
+      <button class="btn ghost" id="confirmCancel">Отмена</button>
+      <button class="btn primary" id="confirmOk">Создать</button>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="fileSource" accept="image/*" hidden>
+<input type="file" id="fileRepl" accept="image/*" hidden>
+<script src="app.js"></script>
+</body>
+</html>

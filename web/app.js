@@ -1,0 +1,670 @@
+(() => {
+'use strict';
+
+/* ═══ состояние ═══ */
+const S = {
+  sid: null, dir: null, srcW: 0, srcH: 0, replW: 0, replH: 0,
+  mode: 'mask', tool: 'brush', brushSize: 48, maskOpacity: .5, dilate: 6,
+  strokes: [], quad: null, view: null,
+  cleaned: false, hasRepl: false, hasResult: false,
+  params: { color: 70, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100 },
+  steps: 24, busy: false, guides: true, compare: false, comparePos: .5,
+  hoverCorner: -1, hoverInside: false,
+};
+const CAPS = { lama: false, cuda: false, comfyui: false, comfyui_model: null };
+const IMG = {};
+const V = { vw: 0, vh: 0, k: 1, ox: 0, oy: 0, iw: 0, ih: 0 };
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const coarse = matchMedia('(pointer: coarse)').matches;
+
+const $ = id => document.getElementById(id);
+const els = {};
+['chipLama','chipCuda','chipComfy','chipSession','btnNew','btnExport','btnExportLabel','topProgress',
+ 'toolBrush','toolEraser','btnUndo','btnClearMask','btnGuides','btnCompare','stageMeta','viewport',
+ 'dropzone','dzPick','dzBar','cvBase','cvPaint','cvUi','busy','busyLabel','busyTime','renderDot','viewBadge',
+ 'filmstrip','btnSourcePick','srcInfo','maskControls','promptControls','shieldHint','engineSel',
+ 'rngBrush','valBrush','rngDilate','valDilate','rngMaskOp','valMaskOp','btnRunMask',
+ 'promptText','stepMinus','stepPlus','stepsVal','rngDenoise','valDenoise','seedInput','btnSeed',
+ 'btnRunPrompt','comfyHint','btnResetClean','replDrop','replThumb','replEmpty','btnReplPick','btnQuadReset',
+ 'gateHint','replGate','rngColor','valColor','rngLight','valLight','rngGrain','valGrain','rngBlur','valBlur',
+ 'rngFeather','valFeather','rngOpacity','valOpacity','fmtSel','btnExport2','btnCleanDl','tempNote',
+ 'toasts','confirmBox','confirmTitle','confirmText','confirmOk','confirmCancel','fileSource','fileRepl']
+ .forEach(id => els[id] = $(id));
+
+const ctxB = els.cvBase.getContext('2d');
+const ctxP = els.cvPaint.getContext('2d');
+const ctxU = els.cvUi.getContext('2d');
+const VIEW_LABEL = { source: 'ИСХОДНИК', cleaned: 'ОЧИЩЕНО', replacement: 'ЗАМЕНА', result: 'РЕЗУЛЬТАТ' };
+
+/* ═══ утилиты ═══ */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const loadImg = url => new Promise((res, rej) => {
+  const i = new Image();
+  i.onload = () => res(i);
+  i.onerror = () => rej(new Error('Не удалось загрузить изображение'));
+  i.src = url;
+});
+async function api(path, body, method = 'POST') {
+  const r = await fetch(path, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail || ('HTTP ' + r.status));
+  return j;
+}
+function xhrUpload(url, file, onProg) {
+  return new Promise((res, rej) => {
+    const fd = new FormData(); fd.append('file', file);
+    const x = new XMLHttpRequest();
+    x.open('POST', url);
+    x.upload.onprogress = e => { if (e.lengthComputable) onProg(e.loaded / e.total); };
+    x.onload = () => {
+      try {
+        const j = JSON.parse(x.responseText);
+        x.status >= 400 ? rej(new Error(j.detail || 'HTTP ' + x.status)) : res(j);
+      } catch { rej(new Error('Некорректный ответ сервера')); }
+    };
+    x.onerror = () => rej(new Error('Сервер недоступен'));
+    x.send(fd);
+  });
+}
+let lastErrToast = 0;
+function toast(type, msg, action) {
+  const t = document.createElement('div');
+  t.className = 'toast ' + type;
+  const m = document.createElement('div'); m.className = 'tmsg'; m.textContent = msg; t.appendChild(m);
+  if (action) {
+    const b = document.createElement('button'); b.className = 'tact'; b.textContent = action.label;
+    b.onclick = () => { kill(); action.fn(); }; t.appendChild(b);
+  }
+  const x = document.createElement('button'); x.className = 'tx'; x.textContent = '✕'; x.setAttribute('aria-label', 'Закрыть');
+  x.onclick = kill; t.appendChild(x);
+  els.toasts.appendChild(t);
+  const timer = setTimeout(kill, type === 'error' ? 8000 : 4500);
+  function kill() { clearTimeout(timer); t.classList.add('out'); setTimeout(() => t.remove(), 260); }
+}
+const toastErr = m => { const n = Date.now(); if (n - lastErrToast > 1500) { lastErrToast = n; toast('error', m); } };
+const wrap = fn => async (...a) => { try { await fn(...a); } catch (e) { toast('error', e.message || String(e)); } };
+
+let confirmCb = null;
+function showConfirm(title, text, okLabel, cb) {
+  els.confirmTitle.textContent = title; els.confirmText.textContent = text;
+  els.confirmOk.textContent = okLabel; confirmCb = cb;
+  els.confirmBox.hidden = false; els.confirmOk.focus();
+}
+function hideConfirm() { els.confirmBox.hidden = true; confirmCb = null; }
+
+/* ═══ холсты ═══ */
+function sizeCanvases() {
+  const r = els.viewport.getBoundingClientRect();
+  V.vw = Math.max(60, r.width); V.vh = Math.max(60, r.height);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  for (const [cv, ctx] of [[els.cvBase, ctxB], [els.cvPaint, ctxP], [els.cvUi, ctxU]]) {
+    cv.width = Math.round(V.vw * dpr); cv.height = Math.round(V.vh * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  fitView(); replayStrokes(); drawBase();
+}
+function fitView() {
+  const img = IMG[S.view];
+  if (!img) { els.stageMeta.textContent = S.sid ? `${S.srcW}×${S.srcH}` : '—'; return; }
+  V.iw = img.naturalWidth; V.ih = img.naturalHeight;
+  V.k = Math.min((V.vw - 28) / V.iw, (V.vh - 28) / V.ih);
+  V.ox = (V.vw - V.iw * V.k) / 2; V.oy = (V.vh - V.ih * V.k) / 2;
+  els.stageMeta.textContent = `${V.iw}×${V.ih} · ${Math.round(V.k * 100)}%`;
+}
+function drawBase() {
+  ctxB.clearRect(0, 0, V.vw, V.vh);
+  const img = IMG[S.view];
+  if (!img) return;
+  const w = V.iw * V.k, h = V.ih * V.k;
+  ctxB.drawImage(img, V.ox, V.oy, w, h);
+  if (S.compare && S.view === 'result' && IMG.source) {
+    const dx = V.ox + S.comparePos * w;
+    ctxB.save(); ctxB.beginPath(); ctxB.rect(0, 0, dx, V.vh); ctxB.clip();
+    ctxB.drawImage(IMG.source, V.ox, V.oy, w, h); ctxB.restore();
+  }
+}
+const paintable = () => S.view === 'source' || S.view === 'cleaned';
+function refreshPaintVis() {
+  els.cvPaint.style.opacity = paintable() ? (S.mode === 'shield' ? .28 : 1) : 0;
+}
+function strokePath(ctx, pts) {
+  if (pts.length === 1) {
+    ctx.beginPath(); ctx.arc(pts[0][0], pts[0][1], ctx.lineWidth / 2, 0, 7); ctx.fill(); return;
+  }
+  ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.stroke();
+}
+function replayStrokes() {
+  ctxP.clearRect(0, 0, V.vw, V.vh);
+  ctxP.lineCap = ctxP.lineJoin = 'round';
+  for (const st of S.strokes) {
+    ctxP.globalCompositeOperation = st.tool === 'eraser' ? 'destination-out' : 'source-over';
+    ctxP.globalAlpha = st.tool === 'eraser' ? 1 : S.maskOpacity;
+    ctxP.strokeStyle = ctxP.fillStyle = '#FF3D8A';
+    ctxP.lineWidth = Math.max(1, st.size * V.k);
+    strokePath(ctxP, st.pts.map(p => [V.ox + p[0] * V.k, V.oy + p[1] * V.k]));
+  }
+  ctxP.globalCompositeOperation = 'source-over'; ctxP.globalAlpha = 1;
+}
+function maskDataURL() {
+  const k = Math.min(1, 2048 / Math.max(S.srcW, S.srcH));
+  const w = Math.max(1, Math.round(S.srcW * k)), h = Math.max(1, Math.round(S.srcH * k));
+  const layer = document.createElement('canvas'); layer.width = w; layer.height = h;
+  const lc = layer.getContext('2d'); lc.lineCap = lc.lineJoin = 'round';
+  for (const st of S.strokes) {
+    lc.globalCompositeOperation = st.tool === 'eraser' ? 'destination-out' : 'source-over';
+    lc.globalAlpha = 1; lc.strokeStyle = lc.fillStyle = '#fff';
+    lc.lineWidth = Math.max(1, st.size * k);
+    strokePath(lc, st.pts.map(p => [p[0] * k, p[1] * k]));
+  }
+  const out = document.createElement('canvas'); out.width = w; out.height = h;
+  const oc = out.getContext('2d'); oc.fillStyle = '#000'; oc.fillRect(0, 0, w, h);
+  oc.drawImage(layer, 0, 0);
+  return out.toDataURL('image/png');
+}
+
+/* ═══ UI-слой: курсор, углы, разделитель — один rAF-цикл ═══ */
+const ptr = { x: 0, y: 0, inside: false };
+const quadScreen = () => S.quad.map(q => [V.ox + q[0] * V.iw * V.k, V.oy + q[1] * V.ih * V.k]);
+function pointInPoly(x, y, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i], [xj, yj] = pts[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function drawUi(t) {
+  ctxU.clearRect(0, 0, V.vw, V.vh);
+  if (!IMG[S.view]) return;
+  if (S.quad && S.view !== 'replacement' && (S.mode === 'shield' || S.hasResult)) {
+    const pts = quadScreen();
+    if (S.guides) {
+      ctxU.save();
+      ctxU.strokeStyle = '#FFB020'; ctxU.lineWidth = 1.6;
+      ctxU.setLineDash([7, 6]); ctxU.lineDashOffset = reduced ? 0 : -(t / 45) % 13;
+      ctxU.shadowColor = 'rgba(255,176,32,.6)'; ctxU.shadowBlur = 7;
+      ctxU.beginPath(); ctxU.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < 4; i++) ctxU.lineTo(pts[i][0], pts[i][1]);
+      ctxU.closePath(); ctxU.stroke(); ctxU.restore();
+    }
+    if (S.mode === 'shield') {
+      pts.forEach(([x, y], i) => {
+        const r = i === S.hoverCorner ? 9 : 6.5;
+        ctxU.save();
+        ctxU.shadowColor = 'rgba(255,176,32,.8)'; ctxU.shadowBlur = 10;
+        ctxU.fillStyle = '#0B0E14'; ctxU.strokeStyle = i === S.hoverCorner ? '#FF3D8A' : '#FFB020';
+        ctxU.lineWidth = 2.4;
+        ctxU.beginPath(); ctxU.arc(x, y, r, 0, 7); ctxU.fill(); ctxU.stroke();
+        ctxU.restore();
+      });
+    }
+  }
+  if (S.compare && S.view === 'result') {
+    const dx = V.ox + S.comparePos * V.iw * V.k;
+    ctxU.save();
+    ctxU.strokeStyle = '#22D3EE'; ctxU.lineWidth = 2; ctxU.shadowColor = 'rgba(34,211,238,.7)'; ctxU.shadowBlur = 8;
+    ctxU.beginPath(); ctxU.moveTo(dx, V.oy); ctxU.lineTo(dx, V.oy + V.ih * V.k); ctxU.stroke();
+    const cy = V.oy + V.ih * V.k / 2;
+    ctxU.fillStyle = '#0B0E14';
+    ctxU.beginPath(); ctxU.arc(dx, cy, 13, 0, 7); ctxU.fill(); ctxU.stroke();
+    ctxU.fillStyle = '#22D3EE'; ctxU.font = '700 11px Manrope'; ctxU.textAlign = 'center'; ctxU.textBaseline = 'middle';
+    ctxU.fillText('‹›', dx, cy);
+    ctxU.font = '600 10px "JetBrains Mono"';
+    ctxU.fillText('ДО', dx - 26, V.oy + 14); ctxU.fillText('ПОСЛЕ', dx + 32, V.oy + 14);
+    ctxU.restore();
+  }
+  if (ptr.inside && !S.busy && S.mode !== 'shield' && paintable()) {
+    const r = Math.max(2, S.brushSize * V.k / 2);
+    ctxU.save();
+    ctxU.strokeStyle = S.tool === 'eraser' ? '#22D3EE' : '#FF3D8A';
+    ctxU.lineWidth = 1.4; ctxU.setLineDash(S.tool === 'eraser' ? [4, 4] : []);
+    ctxU.beginPath(); ctxU.arc(ptr.x, ptr.y, r, 0, 7); ctxU.stroke();
+    ctxU.fillStyle = ctxU.strokeStyle;
+    ctxU.beginPath(); ctxU.arc(ptr.x, ptr.y, 1.6, 0, 7); ctxU.fill();
+    ctxU.restore();
+  }
+}
+(function tick(t) { drawUi(t || 0); requestAnimationFrame(tick); })(0);
+
+/* ═══ виды и режимы ═══ */
+function setView(v) {
+  S.view = v;
+  if (v !== 'result') { S.compare = false; els.btnCompare.classList.remove('active'); }
+  fitView(); drawBase(); refreshPaintVis();
+  els.viewBadge.hidden = !v;
+  if (v) {
+    els.viewBadge.textContent = VIEW_LABEL[v];
+    els.viewBadge.className = 'viewbadge mono v-' + v;
+  }
+  document.querySelectorAll('.slot').forEach(s => s.classList.toggle('active', s.dataset.view === v));
+  els.btnCompare.disabled = !(v === 'result' && S.hasResult);
+  updateGates();
+}
+function setMode(m) {
+  S.mode = m;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.mode === m));
+  els.maskControls.hidden = m !== 'mask';
+  els.promptControls.hidden = m !== 'prompt';
+  els.shieldHint.hidden = m !== 'shield';
+  refreshPaintVis(); updateCursor(); updateGates();
+}
+function setTool(t) {
+  S.tool = t;
+  els.toolBrush.classList.toggle('active', t === 'brush');
+  els.toolEraser.classList.toggle('active', t === 'eraser');
+}
+function setSlot(view, url) {
+  const slot = document.querySelector(`.slot[data-view="${view}"]`);
+  const img = slot.querySelector('img');
+  if (url) { img.src = url; slot.classList.add('has'); slot.disabled = false; }
+  else { img.removeAttribute('src'); slot.classList.remove('has', 'active'); slot.disabled = true; }
+}
+function updateGates() {
+  const paint = paintable() && !S.busy;
+  els.btnRunMask.disabled = !(S.sid && S.strokes.length && !S.busy);
+  els.btnRunPrompt.disabled = !(S.sid && CAPS.comfyui && els.promptText.value.trim() && !S.busy);
+  els.btnUndo.disabled = els.btnClearMask.disabled = !(S.strokes.length && paint);
+  els.toolBrush.disabled = els.toolEraser.disabled = !paint;
+  els.btnExport.disabled = els.btnExport2.disabled = !S.hasResult;
+  els.btnCleanDl.disabled = !S.cleaned;
+  els.btnResetClean.hidden = !S.cleaned;
+  els.btnQuadReset.disabled = !S.hasRepl;
+  els.replGate.classList.toggle('off', !S.hasRepl);
+  els.gateHint.hidden = S.hasRepl;
+}
+function updateCursor() {
+  let c = 'default';
+  if (S.busy) c = 'wait';
+  else if (S.mode === 'shield' && S.quad && S.view !== 'replacement')
+    c = S.hoverCorner >= 0 ? 'grab' : (S.hoverInside ? 'move' : 'default');
+  else if (S.mode !== 'shield' && paintable()) c = 'none';
+  else if (S.compare && S.view === 'result') c = 'ew-resize';
+  els.cvUi.style.cursor = c;
+}
+function flash() {
+  els.viewport.classList.remove('flash'); void els.viewport.offsetWidth;
+  els.viewport.classList.add('flash');
+}
+
+/* ═══ busy ═══ */
+let busyTimer = null, busyT0 = 0;
+function setBusy(on, label) {
+  S.busy = on;
+  els.busy.hidden = !on;
+  els.topProgress.classList.toggle('run', on);
+  if (on) {
+    els.busyLabel.textContent = label; busyT0 = performance.now();
+    busyTimer = setInterval(() => {
+      els.busyTime.textContent = ((performance.now() - busyT0) / 1000).toFixed(1) + ' с';
+    }, 100);
+  } else { clearInterval(busyTimer); busyTimer = null; }
+  updateGates(); updateCursor();
+}
+
+/* ═══ загрузка файлов ═══ */
+function checkFile(f) {
+  if (!f) return false;
+  if (!/^image\//.test(f.type)) { toast('error', 'Нужен файл изображения (JPG, PNG, WebP…)'); return false; }
+  if (f.size > 40 * 1024 * 1024) { toast('error', 'Файл больше 40 МБ'); return false; }
+  return true;
+}
+const uploadSource = wrap(async f => {
+  if (!checkFile(f)) return;
+  els.dzBar.style.width = '4%';
+  const j = await xhrUpload('/api/s', f, p => els.dzBar.style.width = (p * 100).toFixed(0) + '%');
+  resetState(false);
+  S.sid = j.sid; S.dir = j.dir; S.srcW = j.width; S.srcH = j.height;
+  IMG.source = await loadImg(j.url);
+  els.dropzone.style.display = 'none';
+  els.chipSession.hidden = false; els.chipSession.textContent = j.dir;
+  els.srcInfo.textContent = `${j.width}×${j.height}`;
+  els.tempNote.textContent = 'temp/' + j.dir;
+  setSlot('source', j.url);
+  sizeCanvases(); setView('source'); setMode('mask');
+  toast('success', `Фото загружено · сессия ${j.dir}`);
+  els.dzBar.style.width = '0';
+});
+const uploadRepl = wrap(async f => {
+  if (!S.sid) { toast('warn', 'Сначала загрузите исходное фото щита'); return; }
+  if (!checkFile(f)) return;
+  els.topProgress.style.width = '6%';
+  const j = await xhrUpload(`/api/s/${S.sid}/repl`, f, p => els.topProgress.style.width = (p * 100).toFixed(0) + '%');
+  S.replW = j.width; S.replH = j.height; S.hasRepl = true;
+  IMG.replacement = await loadImg(j.url);
+  els.replThumb.src = j.url; els.replThumb.hidden = false; els.replEmpty.style.display = 'none';
+  setSlot('replacement', j.url);
+  initQuad(); setMode('shield');
+  els.topProgress.style.width = '0';
+  toast('success', 'Фото замены загружено — тяните углы на щит');
+  updateGates(); scheduleCompose();
+});
+function initQuad() {
+  const ar = (S.replH / S.replW) * (S.srcW / S.srcH);
+  let w = .62, h = w * ar;
+  if (h > .7) { h = .7; w = h / ar; }
+  S.quad = [[.5 - w / 2, .5 - h / 2], [.5 + w / 2, .5 - h / 2], [.5 + w / 2, .5 + h / 2], [.5 - w / 2, .5 + h / 2]];
+}
+
+/* ═══ композитинг (живой предпросмотр) ═══ */
+let composeTimer = 0, lastCompose = 0, reqSeq = 0;
+function scheduleCompose() {
+  if (!S.sid || !S.hasRepl || !S.quad) return;
+  els.renderDot.hidden = false;
+  clearTimeout(composeTimer);
+  const now = performance.now();
+  if (now - lastCompose > 240) { lastCompose = now; doCompose(); }
+  else composeTimer = setTimeout(() => { lastCompose = performance.now(); doCompose(); }, 150);
+}
+async function doCompose() {
+  const seq = ++reqSeq;
+  try {
+    const j = await api(`/api/s/${S.sid}/compose`, { quad: S.quad, params: S.params });
+    if (seq !== reqSeq) return;
+    const img = await loadImg(j.url);
+    if (seq !== reqSeq) return;
+    IMG.result = img; S.hasResult = true;
+    setSlot('result', j.url);
+    setView('result'); flash(); updateGates();
+  } catch (e) { if (seq === reqSeq) toastErr(e.message); }
+  finally { if (seq === reqSeq) els.renderDot.hidden = true; }
+}
+
+/* ═══ удаление объектов ═══ */
+const runMask = wrap(async () => {
+  if (!S.strokes.length) return;
+  const engine = els.engineSel.value;
+  setBusy(true, engine === 'lama' ? 'Удаляю объекты · LaMa…' : 'Удаляю объекты · OpenCV…');
+  try {
+    const j = await api(`/api/s/${S.sid}/inpaint`, { mask: maskDataURL(), engine, dilate: S.dilate });
+    IMG.cleaned = await loadImg(j.url);
+    S.cleaned = true; S.strokes = []; replayStrokes();
+    setSlot('cleaned', j.url); setView('cleaned');
+    toast('success', `Готово за ${(j.ms / 1000).toFixed(1)} с · ${j.engine === 'lama' ? 'LaMa' : 'OpenCV'}`);
+    if (j.note) toast('warn', j.note);
+    if (S.hasRepl) scheduleCompose();
+  } finally { setBusy(false); }
+});
+const runPrompt = wrap(async () => {
+  setBusy(true, 'Генерирую в ComfyUI… это может занять пару минут');
+  try {
+    const body = {
+      prompt: els.promptText.value.trim(), steps: S.steps,
+      denoise: +els.rngDenoise.value / 100, seed: +els.seedInput.value || 0,
+      dilate: S.dilate, mask: S.strokes.length ? maskDataURL() : null,
+    };
+    const j = await api(`/api/s/${S.sid}/inpaint-prompt`, body);
+    IMG.cleaned = await loadImg(j.url);
+    S.cleaned = true; S.strokes = []; replayStrokes();
+    setSlot('cleaned', j.url); setView('cleaned');
+    toast('success', `ComfyUI готово за ${(j.ms / 1000).toFixed(0)} с`);
+    if (S.hasRepl) scheduleCompose();
+  } finally { setBusy(false); }
+});
+const resetClean = wrap(async () => {
+  await api(`/api/s/${S.sid}/clean-reset`);
+  S.cleaned = false; delete IMG.cleaned;
+  setSlot('cleaned', null); setView('source');
+  if (S.hasRepl) scheduleCompose();
+  toast('info', 'Очистка сброшена', { label: 'Вернуть', fn: wrap(async () => {
+    const j = await api(`/api/s/${S.sid}/clean-undo`);
+    IMG.cleaned = await loadImg(j.url);
+    S.cleaned = true; setSlot('cleaned', j.url); setView('cleaned');
+    if (S.hasRepl) scheduleCompose();
+    toast('success', 'Очистка восстановлена');
+  })});
+});
+
+/* ═══ указатель: маска / углы / разделитель ═══ */
+let drag = null;
+const toImg = e => {
+  const r = els.cvUi.getBoundingClientRect();
+  const x = e.clientX - r.left, y = e.clientY - r.top;
+  return { x, y, ix: (x - V.ox) / V.k, iy: (y - V.oy) / V.k,
+           nx: (x - V.ox) / (V.iw * V.k), ny: (y - V.oy) / (V.ih * V.k) };
+};
+els.cvUi.addEventListener('contextmenu', e => e.preventDefault());
+els.cvUi.addEventListener('pointerdown', e => {
+  if (S.busy || !IMG[S.view] || drag) return;
+  const p = toImg(e);
+  els.cvUi.setPointerCapture(e.pointerId);
+  if (S.compare && S.view === 'result') {
+    const dx = V.ox + S.comparePos * V.iw * V.k;
+    if (Math.abs(p.x - dx) < 22) { drag = { type: 'divider', id: e.pointerId }; return; }
+  }
+  if (S.mode === 'shield' && S.quad && S.view !== 'replacement') {
+    const pts = quadScreen(), hitR = coarse ? 24 : 13;
+    for (let i = 0; i < 4; i++)
+      if (Math.hypot(p.x - pts[i][0], p.y - pts[i][1]) < hitR) { drag = { type: 'corner', i, id: e.pointerId }; return; }
+    if (pointInPoly(p.x, p.y, pts)) { drag = { type: 'move', id: e.pointerId, last: p }; return; }
+  }
+  if (S.mode !== 'shield' && paintable()) {
+    const tool = e.button === 2 ? 'eraser' : S.tool;
+    S.strokes.push({ tool, size: S.brushSize, pts: [[p.ix, p.iy]] });
+    drag = { type: 'paint', id: e.pointerId };
+    replayStrokes(); updateGates();
+  }
+});
+els.cvUi.addEventListener('pointermove', e => {
+  const p = toImg(e);
+  ptr.x = p.x; ptr.y = p.y; ptr.inside = true;
+  if (!drag) {
+    S.hoverCorner = -1; S.hoverInside = false;
+    if (S.mode === 'shield' && S.quad && S.view !== 'replacement') {
+      const pts = quadScreen(), hitR = coarse ? 24 : 13;
+      for (let i = 0; i < 4; i++)
+        if (Math.hypot(p.x - pts[i][0], p.y - pts[i][1]) < hitR) { S.hoverCorner = i; break; }
+      S.hoverInside = S.hoverCorner < 0 && pointInPoly(p.x, p.y, pts);
+    }
+    updateCursor(); return;
+  }
+  if (e.pointerId !== drag.id) return;
+  if (drag.type === 'paint') {
+    const st = S.strokes[S.strokes.length - 1];
+    const last = st.pts[st.pts.length - 1];
+    if (Math.hypot(p.ix - last[0], p.iy - last[1]) > 1.2) { st.pts.push([p.ix, p.iy]); replayStrokes(); }
+  } else if (drag.type === 'corner') {
+    S.quad[drag.i] = [clamp(p.nx, -.6, 1.6), clamp(p.ny, -.6, 1.6)];
+    scheduleCompose();
+  } else if (drag.type === 'move') {
+    const dx = p.nx - drag.last.nx, dy = p.ny - drag.last.ny;
+    S.quad = S.quad.map(q => [clamp(q[0] + dx, -.6, 1.6), clamp(q[1] + dy, -.6, 1.6)]);
+    drag.last = p; scheduleCompose();
+  } else if (drag.type === 'divider') {
+    S.comparePos = clamp(p.nx, .02, .98); drawBase();
+  }
+});
+function endDrag(e) {
+  if (!drag || (e && e.pointerId !== drag.id)) return;
+  const was = drag.type; drag = null;
+  if (was === 'paint') updateGates();
+  if (was === 'corner' || was === 'move') scheduleCompose();
+  updateCursor();
+}
+els.cvUi.addEventListener('pointerup', endDrag);
+els.cvUi.addEventListener('pointercancel', endDrag);
+els.cvUi.addEventListener('pointerleave', () => { ptr.inside = false; });
+
+/* ═══ слайдеры ═══ */
+function paintTrack(input) {
+  const p = (input.value - input.min) / (input.max - input.min) * 100;
+  input.style.setProperty('--p', p + '%');
+}
+function bindRange(input, out, fmt, onChange) {
+  const h = () => { paintTrack(input); if (out) out.textContent = fmt(+input.value); onChange(+input.value); };
+  input.addEventListener('input', h); paintTrack(input); if (out) out.textContent = fmt(+input.value);
+}
+bindRange(els.rngBrush, els.valBrush, v => v + ' px', v => S.brushSize = v);
+bindRange(els.rngDilate, els.valDilate, v => v + ' px', v => S.dilate = v);
+bindRange(els.rngMaskOp, els.valMaskOp, v => v + '%', v => { S.maskOpacity = v / 100; replayStrokes(); });
+bindRange(els.rngDenoise, els.valDenoise, v => v + '%', () => {});
+[['rngColor','valColor','color',v=>v+'%'],['rngLight','valLight','light',v=>v+'%'],
+ ['rngGrain','valGrain','grain',v=>v+'%'],['rngBlur','valBlur','blur',v=>v.toFixed(1)+' px'],
+ ['rngFeather','valFeather','feather',v=>v+' px'],['rngOpacity','valOpacity','opacity',v=>v+'%']]
+ .forEach(([rid, oid, key, fmt]) =>
+   bindRange(els[rid], els[oid], fmt, v => { S.params[key] = v; scheduleCompose(); }));
+
+/* ═══ прочие контролы ═══ */
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setMode(t.dataset.mode)));
+els.toolBrush.addEventListener('click', () => setTool('brush'));
+els.toolEraser.addEventListener('click', () => setTool('eraser'));
+els.btnUndo.addEventListener('click', () => { S.strokes.pop(); replayStrokes(); updateGates(); });
+els.btnClearMask.addEventListener('click', () => { S.strokes = []; replayStrokes(); updateGates(); });
+els.btnGuides.addEventListener('click', () => { S.guides = !S.guides; els.btnGuides.classList.toggle('active', S.guides); });
+els.btnCompare.addEventListener('click', () => {
+  if (S.view !== 'result') return;
+  S.compare = !S.compare; els.btnCompare.classList.toggle('active', S.compare); drawBase(); updateCursor();
+});
+els.btnRunMask.addEventListener('click', runMask);
+els.btnRunPrompt.addEventListener('click', runPrompt);
+els.btnResetClean.addEventListener('click', resetClean);
+els.promptText.addEventListener('input', updateGates);
+els.stepMinus.addEventListener('click', () => { S.steps = clamp(S.steps - 2, 4, 60); els.stepsVal.textContent = S.steps; });
+els.stepPlus.addEventListener('click', () => { S.steps = clamp(S.steps + 2, 4, 60); els.stepsVal.textContent = S.steps; });
+const rollSeed = () => els.seedInput.value = Math.floor(Math.random() * 4294967295);
+els.btnSeed.addEventListener('click', rollSeed);
+els.btnQuadReset.addEventListener('click', () => { initQuad(); scheduleCompose(); toast('info', 'Углы сброшены по центру'); });
+els.engineSel.addEventListener('change', () => {
+  if (els.engineSel.value === 'lama' && !CAPS.lama) { els.engineSel.value = 'opencv'; toast('warn', 'LaMa не установлена на сервере'); }
+});
+els.fmtSel.addEventListener('change', () => {
+  els.btnExportLabel.textContent = 'Скачать ' + (els.fmtSel.value === 'jpeg' ? 'JPEG' : 'PNG');
+});
+function doExport() {
+  if (!S.hasResult) return;
+  const a = document.createElement('a');
+  a.href = `/api/s/${S.sid}/export?fmt=${els.fmtSel.value}`; a.download = '';
+  document.body.appendChild(a); a.click(); a.remove();
+  toast('success', 'Экспорт в полном разрешении запущен');
+}
+els.btnExport.addEventListener('click', doExport);
+els.btnExport2.addEventListener('click', doExport);
+els.btnCleanDl.addEventListener('click', () => {
+  const a = document.createElement('a');
+  a.href = `/api/s/${S.sid}/export-cleaned`; a.download = '';
+  document.body.appendChild(a); a.click(); a.remove();
+});
+document.querySelectorAll('.slot').forEach(s => s.addEventListener('click', () => {
+  if (IMG[s.dataset.view]) setView(s.dataset.view);
+}));
+
+/* ═══ файлы: кнопки, drag&drop, буфер ═══ */
+els.dzPick.addEventListener('click', () => els.fileSource.click());
+els.btnSourcePick.addEventListener('click', () => els.fileSource.click());
+els.btnReplPick.addEventListener('click', () => els.fileRepl.click());
+els.replDrop.addEventListener('click', () => els.fileRepl.click());
+els.replDrop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); els.fileRepl.click(); } });
+els.fileSource.addEventListener('change', () => { uploadSource(els.fileSource.files[0]); els.fileSource.value = ''; });
+els.fileRepl.addEventListener('change', () => { uploadRepl(els.fileRepl.files[0]); els.fileRepl.value = ''; });
+
+function dnd(el, onFile, cls) {
+  let depth = 0;
+  el.addEventListener('dragenter', e => { e.preventDefault(); depth++; el.classList.add(cls); });
+  el.addEventListener('dragover', e => e.preventDefault());
+  el.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; el.classList.remove(cls); } });
+  el.addEventListener('drop', e => {
+    e.preventDefault(); depth = 0; el.classList.remove(cls);
+    const f = [...(e.dataTransfer?.files || [])].find(f => /^image\//.test(f.type));
+    if (f) onFile(f, e); else toast('warn', 'В перетащенном нет изображения');
+  });
+}
+dnd(els.viewport, (f, e) => {
+  if (S.sid && (S.mode === 'shield' || e.shiftKey)) { uploadRepl(f); toast('info', 'Загружено как фото замены'); }
+  else uploadSource(f);
+}, 'drag');
+dnd(els.replDrop, f => uploadRepl(f), 'drag');
+
+window.addEventListener('paste', e => {
+  const item = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
+  if (!item) return;
+  e.preventDefault();
+  const f = item.getAsFile();
+  if (S.sid && S.mode === 'shield') { uploadRepl(f); toast('info', 'Фото из буфера → замена'); }
+  else uploadSource(f);
+});
+
+/* ═══ клавиатура ═══ */
+window.addEventListener('keydown', e => {
+  if (!els.confirmBox.hidden) {
+    if (e.key === 'Escape') hideConfirm();
+    if (e.key === 'Enter' && confirmCb) { const cb = confirmCb; hideConfirm(); cb(); }
+    return;
+  }
+  if (e.target.closest('input,textarea,select')) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+    e.preventDefault(); if (S.strokes.length) { S.strokes.pop(); replayStrokes(); updateGates(); } return;
+  }
+  const k = e.key.toLowerCase();
+  if (k === 'b' || k === 'и') setTool('brush');
+  if (k === 'e' || k === 'у') setTool('eraser');
+  if (e.key === '[' || e.key === ']') {
+    els.rngBrush.value = clamp(+els.rngBrush.value + (e.key === ']' ? 6 : -6), 4, 200);
+    els.rngBrush.dispatchEvent(new Event('input'));
+  }
+});
+
+/* ═══ новая сессия ═══ */
+function resetState(full) {
+  S.sid = S.dir = null; S.srcW = S.srcH = S.replW = S.replH = 0;
+  S.strokes = []; S.quad = null; S.cleaned = S.hasRepl = S.hasResult = false;
+  S.compare = false; S.hoverCorner = -1; S.hoverInside = false;
+  for (const k of Object.keys(IMG)) delete IMG[k];
+  ['source', 'cleaned', 'replacement', 'result'].forEach(v => setSlot(v, null));
+  els.replThumb.hidden = true; els.replThumb.removeAttribute('src');
+  els.replEmpty.style.display = '';
+  els.chipSession.hidden = true; els.srcInfo.textContent = '—';
+  els.tempNote.textContent = 'Сессии сохраняются в temp/<дата-время>';
+  els.btnCompare.classList.remove('active');
+  if (full) {
+    S.params = { color: 70, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100 };
+    [['rngColor', 70], ['rngLight', 55], ['rngGrain', 30], ['rngBlur', .6], ['rngFeather', 6], ['rngOpacity', 100]]
+      .forEach(([id, v]) => { els[id].value = v; els[id].dispatchEvent(new Event('input')); });
+    els.promptText.value = ''; S.steps = 24; els.stepsVal.textContent = 24; rollSeed();
+    els.dropzone.style.display = '';
+    setMode('mask'); setTool('brush');
+  }
+  setView(null); replayStrokes(); updateGates();
+}
+els.btnNew.addEventListener('click', () => {
+  if (!S.sid) { toast('info', 'Сессия ещё не начата — просто загрузите фото'); return; }
+  showConfirm('Начать новую сессию?',
+    `Файлы текущей сессии останутся на диске: temp/${S.dir}`, 'Создать', () => {
+      resetState(true); toast('success', 'Новая сессия — загрузите фото щита');
+    });
+});
+els.confirmOk.addEventListener('click', () => { const cb = confirmCb; hideConfirm(); if (cb) cb(); });
+els.confirmCancel.addEventListener('click', hideConfirm);
+els.confirmBox.addEventListener('click', e => { if (e.target === els.confirmBox) hideConfirm(); });
+
+/* ═══ возможности сервера ═══ */
+const applyCaps = wrap(async (force) => {
+  const j = await api('/api/caps' + (force ? '?force=1' : null), null, 'GET');
+  Object.assign(CAPS, j);
+  els.chipLama.className = 'chip ' + (j.lama ? 'ok' : 'off');
+  els.chipCuda.className = 'chip ' + (j.cuda ? 'ok' : 'off');
+  els.chipComfy.className = 'chip ' + (j.comfyui ? 'ok' : 'off');
+  els.chipComfy.title = j.comfyui ? ('ComfyUI: ' + (j.comfyui_model || 'модель не найдена')) : ('Недоступен: ' + j.comfyui_url);
+  els.engineSel.querySelector('option[value="lama"]').disabled = !j.lama;
+  if (!j.lama && els.engineSel.value === 'lama') els.engineSel.value = 'opencv';
+  els.comfyHint.innerHTML = j.comfyui
+    ? `ComfyUI подключён · модель: <b>${j.comfyui_model || '—'}</b>. Маска уточняет область.`
+    : 'Нужен запущенный ComfyUI (env <b>COMFYUI_URL</b>). Режим маски работает без него.';
+  updateGates();
+  if (force) toast('info', `LaMa: ${j.lama ? 'да' : 'нет'} · CUDA: ${j.cuda ? 'да' : 'нет'} · ComfyUI: ${j.comfyui ? 'да' : 'нет'}`);
+});
+[els.chipLama, els.chipCuda, els.chipComfy].forEach(c => c.addEventListener('click', () => applyCaps(true)));
+
+/* ═══ старт ═══ */
+new ResizeObserver(() => sizeCanvases()).observe(els.viewport);
+window.addEventListener('resize', sizeCanvases);
+rollSeed();
+sizeCanvases();
+setMode('mask');
+updateGates();
+applyCaps(false).catch(() => toast('warn', 'Сервер не отвечает — обновите страницу'));
+})();

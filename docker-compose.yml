@@ -1,0 +1,17 @@
+services:
+  studio:
+    build:
+      context: .
+      args:
+        INSTALL_LAMA: "0"
+    ports:
+      - "8000:8000"
+    environment:
+      STUDIO_TEMP: /app/temp
+      STUDIO_PREVIEW: "1400"
+      COMFYUI_URL: ${COMFYUI_URL:-http://host.docker.internal:8188}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./temp:/app/temp
+    restart: unless-stopped
