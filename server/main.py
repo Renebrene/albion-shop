@@ -102,6 +102,8 @@ class ComposeParams(BaseModel):
 class ComposeBody(BaseModel):
     quad: list[list[float]]
     params: ComposeParams = ComposeParams()
+    # Маска объектов перед щитом (провода, ветки) — остаются пиксели исходника.
+    occluder: str | None = None
 
     @field_validator("quad")
     @classmethod
@@ -500,11 +502,17 @@ def build_router(svc: AppServices) -> APIRouter:
                 raise HTTPException(409, "Сначала загрузите фото для замены")
             base = pipeline.imread(s.base_path())
             repl = pipeline.imread(rp)
+            occluder = pipeline.decode_mask(body.occluder, base.shape) if body.occluder else None
             t0 = time.perf_counter()
             with svc.compose_sem:
                 try:
                     out = pipeline.compose_preview(
-                        base, repl, body.quad, params, settings.STUDIO_PREVIEW
+                        base,
+                        repl,
+                        body.quad,
+                        params,
+                        settings.STUDIO_PREVIEW,
+                        occluder=occluder,
                     )
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
@@ -527,10 +535,13 @@ def build_router(svc: AppServices) -> APIRouter:
                 raise HTTPException(409, "Сначала загрузите фото для замены")
             base = pipeline.imread(_base_file(s, body.base))
             repl = pipeline.imread(rp)
+            occluder = pipeline.decode_mask(body.occluder, base.shape) if body.occluder else None
             t0 = time.perf_counter()
             with svc.compose_sem:
                 try:
-                    out = pipeline.compose(base, repl, body.quad, params, scale=1.0)
+                    out = pipeline.compose(
+                        base, repl, body.quad, params, scale=1.0, occluder=occluder
+                    )
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
             ms = int((time.perf_counter() - t0) * 1000)

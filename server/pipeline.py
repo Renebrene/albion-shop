@@ -367,10 +367,13 @@ def compose(
     quad: Sequence[Sequence[float]],
     p: Mapping[str, Any],
     scale: float = 1.0,
+    occluder: np.ndarray | None = None,
 ) -> np.ndarray:
     """Вставка replacement в quad (гомография) с цветокоррекцией и растушёвкой.
 
     quad — 4 нормализованные точки [TL,TR,BR,BL]; scale — preview/full для px-параметров.
+    occluder — маска 0/255 объектов перед щитом (провода, ветки): там альфа
+    обнуляется, и остаются пиксели исходника.
     Обработка идёт только по ROI (bbox quad + отступ под растушёвку/освещение),
     поэтому память и время не зависят от площади всего кадра.
     """
@@ -508,6 +511,13 @@ def compose(
         alpha = np.asarray(cv2.GaussianBlur(alpha, (0, 0), f), dtype=np.float32)
     if opacity < 1.0:
         alpha *= opacity
+    if occluder is not None:
+        occ = occluder
+        if occ.shape[:2] != (H, W):
+            occ = cv2.resize(occ, (W, H), interpolation=cv2.INTER_NEAREST)
+        occ_roi = occ[y0:y1, x0:x1]
+        alpha *= 1.0 - np.clip(occ_roi.astype(np.float32) / 255.0, 0.0, 1.0)
+        del occ_roi
 
     out = base.copy()
     out_roi = out[y0:y1, x0:x1]
@@ -528,12 +538,14 @@ def compose_preview(
     quad: Sequence[Sequence[float]],
     p: Mapping[str, Any],
     preview_side: int = 1400,
+    occluder: np.ndarray | None = None,
 ) -> np.ndarray:
     """Живой предпросмотр: тот же compose(), но на уменьшенном кадре (scale)."""
     H, W = base.shape[:2]
     k = min(1.0, preview_side / max(H, W))
     if k < 1.0:
-        base = cv2.resize(
-            base, (max(1, round(W * k)), max(1, round(H * k))), interpolation=cv2.INTER_AREA
-        )
-    return compose(base, repl, quad, p, scale=k)
+        size = (max(1, round(W * k)), max(1, round(H * k)))
+        base = cv2.resize(base, size, interpolation=cv2.INTER_AREA)
+        if occluder is not None:
+            occluder = cv2.resize(occluder, size, interpolation=cv2.INTER_NEAREST)
+    return compose(base, repl, quad, p, scale=k, occluder=occluder)

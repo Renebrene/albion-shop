@@ -81,8 +81,8 @@ temp/<sid>/
 | `POST /api/v1/s/{sid}/repl` | sync | multipart `file` → `replacement.png` под `s.lock`; `{width,height,url}` |
 | `POST /api/v1/s/{sid}/inpaint` | sync | JSON `{mask, protect?, engine: opencv\|lama, dilate 0…40}` (protect — защитная маска: её пиксели вычитаются из удаляемой); проверка непустой маски (422), `inpaint` под `s.inpaint_sem` и `s.lock`; пишет `mask.png`, шаг истории; ответ `{url,ms,engine,note,index,total,can_undo,can_redo}` |
 | `POST /api/v1/s/{sid}/inpaint-prompt` | async | JSON `{prompt, mask?, protect?, dilate, steps 4…60, denoise 0.3…1, seed}`; проверка ComfyUI (`503`), захват `s.lock` без блокировки loop (`_acquire_async`), подготовка/коммит в threadpool, `comfy.generate` с `COMFYUI_TIMEOUT`; `TimeoutError→504`, ошибки ComfyUI/битое изображение→`502`, HTTPException пробрасывается; ответ `{url,ms,width,height,engine:"comfyui",note:null,index,total,can_undo,can_redo}` |
-| `POST /api/v1/s/{sid}/compose` | sync | JSON `{quad, params}` (Pydantic валидирует числа/диапазоны, `validate_quad`); 409 без replacement; сохраняет последние `quad/params` в сессию, рендерит `preview.jpg` под `s.compose_sem`; `{url, ms}` |
-| `POST /api/v1/s/{sid}/export` | sync | JSON `{quad, params, fmt: png\|jpeg, base: current\|source\|cleaned}`; **stateless**: использует `quad/params/base` из тела, а не сохранённые; `cleaned` без очистки → 409; рендер `scale=1.0` под `s.compose_sem`; `FileResponse` `shield_<sid>.<ext>` + `X-Render-Ms`, временный файл удаляется `BackgroundTask(path.unlink)` |
+| `POST /api/v1/s/{sid}/compose` | sync | JSON `{quad, params, occluder?}` (Pydantic валидирует числа/диапазоны, `validate_quad`); 409 без replacement; сохраняет последние `quad/params` в сессию, рендерит `preview.jpg` под `s.compose_sem`; `{url, ms}` |
+| `POST /api/v1/s/{sid}/export` | sync | JSON `{quad, params, occluder?, fmt: png\|jpeg, base: current\|source\|cleaned}`; **stateless**: использует `quad/params/base` из тела, а не сохранённые; `cleaned` без очистки → 409; рендер `scale=1.0` под `s.compose_sem`; `FileResponse` `shield_<sid>.<ext>` + `X-Render-Ms`, временный файл удаляется `BackgroundTask(path.unlink)` |
 | `GET /api/v1/s/{sid}/export-cleaned` | sync | `cleaned.png` (409 если очистки нет) как `cleaned_<sid>.png` |
 | `GET /api/v1/s/{sid}/history` | sync | `history.public_state` под `s.lock`: `{index,total,can_undo,can_redo,entries:[{id,engine,note,ms,created_at,active}]}` |
 | `POST /api/v1/s/{sid}/undo-clean`, `/redo-clean` | sync | `history.undo/redo` под `s.lock`; на дне/вершине → 409; возвращает `{index,total,can_undo,can_redo,cleaned,url}` (`url: null` при `index=0`, `cleaned=false`) |
@@ -197,7 +197,7 @@ replacement/очистки/шага истории или сессия заня�
 
 ### 0.8. Качество и проверки
 
-- 85 pytest-тестов, покрытие строк ~90% (`pytest --cov=server`); тесты покрывают
+- 87 pytest-тестов, покрытие строк ~90% (`pytest --cov=server`); тесты покрывают
   пайплайн, историю, ComfyUI-адаптер (fake HTTP-сервер), API-валидацию, лимиты
   413/422, path traversal, fallback LaMa, конкурентность и изоляцию сессий,
   рестарт с SQLite, изоляцию владельцев, задачи/отмену/SSE, TTL и квоты, `/readyz`.
