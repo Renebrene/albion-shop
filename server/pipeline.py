@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import base64
 import io
+import math
+import os
 import threading
+import uuid
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -9,12 +14,32 @@ from PIL import Image, ImageOps
 
 MAX_SIDE = 4096
 LAMA_SIDE = 2048
+MAX_PIXELS = 60_000_000
+ALLOWED_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
+MASK_MAX_BYTES = 30 * 1024 * 1024
+MASK_MAX_PIXELS = 60_000_000
 
 _LAMA = None
 _LAMA_LOCK = threading.Lock()
 _CUDA_CACHE: bool | None = None
 
 
+class ImageValidationError(ValueError):
+    """Файл не является поддерживаемым изображением или превышает лимиты."""
+
+
+class MaskError(ValueError):
+    """Маска не декодируется или имеет неверный формат."""
+
+
+class QuadError(ValueError):
+    """Координаты углов щита некорректны."""
+
+
+# --------------------------------------------------------------------------- #
+# Файловый ввод-вывод (атомарная запись, чтобы параллельные читатели не видели
+# недописанный файл)
+# --------------------------------------------------------------------------- #
 def imread(path) -> np.ndarray:
     data = np.fromfile(str(path), dtype=np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
@@ -24,35 +49,187 @@ def imread(path) -> np.ndarray:
 
 
 def imwrite(path, img: np.ndarray, params=None) -> None:
+    path = Path(path)
     ext = "." + str(path).rsplit(".", 1)[-1]
     ok, buf = cv2.imencode(ext, img, params or [])
     if not ok:
         raise ValueError(f"Не удалось закодировать {path}")
-    buf.tofile(str(path))
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        buf.tofile(str(tmp))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
-def save_upload(raw: bytes, path) -> tuple[int, int]:
-    """EXIF-ориентация, альфа на белом, кап разрешения, нормализация в PNG."""
-    pil = Image.open(io.BytesIO(raw))
-    pil = ImageOps.exif_transpose(pil)
-    if pil.mode in ("RGBA", "LA", "P"):
-        pil = pil.convert("RGBA")
-        bg = Image.new("RGB", pil.size, (255, 255, 255))
-        bg.paste(pil, mask=pil.split()[-1])
-        pil = bg
-    else:
-        pil = pil.convert("RGB")
-    w, h = pil.size
-    if max(w, h) > MAX_SIDE:
-        s = MAX_SIDE / max(w, h)
-        pil = pil.resize((round(w * s), round(h * s)), Image.LANCZOS)
-    pil.save(str(path), "PNG")
-    return pil.size
+# --------------------------------------------------------------------------- #
+# Загрузка и нормализация изображений
+# --------------------------------------------------------------------------- #
+def _prepare_image(raw: bytes, *, max_side: int, max_pixels: int) -> Image.Image:
+    """Проверяет формат/размеры до декодирования и возвращает RGB-Pillow."""
+    if not raw:
+        raise ImageValidationError("Пустой файл")
+    src: Image.Image | None = None
+    try:
+        src = Image.open(io.BytesIO(raw))
+        fmt = (src.format or "").upper()
+        if fmt not in ALLOWED_FORMATS:
+            raise ImageValidationError("Поддерживаются только JPG, PNG и WebP")
+        w, h = src.size
+        if w < 1 or h < 1:
+            raise ImageValidationError("Некорректный размер изображения")
+        if w * h > max_pixels:
+            raise ImageValidationError(
+                f"Слишком большое изображение: {w}×{h} (лимит {max_pixels / 1_000_000:.0f} Мп)"
+            )
+        src.load()
+        try:
+            transposed = ImageOps.exif_transpose(src)
+            if transposed is not src:
+                src = transposed
+        except Exception:
+            pass  # битый EXIF не должен ломать загрузку
+        if src.mode in ("RGBA", "LA", "P"):
+            rgba = src.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            out = bg
+        else:
+            out = src.convert("RGB")
+        w, h = out.size
+        if max(w, h) > max_side:
+            s = max_side / max(w, h)
+            out = out.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS)
+        return out
+    except ImageValidationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — любые ошибки Pillow превращаем в 422
+        raise ImageValidationError("Это не изображение или формат не поддерживается") from exc
+    finally:
+        if src is not None:
+            try:
+                src.close()
+            except Exception:
+                pass
 
 
+def save_upload(
+    raw: bytes,
+    path,
+    *,
+    max_side: int = MAX_SIDE,
+    max_pixels: int = MAX_PIXELS,
+) -> tuple[int, int]:
+    """EXIF-ориентация, альфа на белом, кап разрешения, атомарная запись PNG."""
+    img = _prepare_image(raw, max_side=max_side, max_pixels=max_pixels)
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        img.save(str(tmp), "PNG")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+        img.close()
+    return img.size
+
+
+def load_image_bgr(
+    raw: bytes,
+    *,
+    max_side: int = MAX_SIDE,
+    max_pixels: int = MAX_PIXELS,
+) -> np.ndarray:
+    """Декодирует байты (результат ComfyUI и т.п.) в BGR-массив OpenCV."""
+    img = _prepare_image(raw, max_side=max_side, max_pixels=max_pixels)
+    try:
+        rgb = np.asarray(img, dtype=np.uint8)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    finally:
+        img.close()
+
+
+# --------------------------------------------------------------------------- #
+# Валидация геометрии и маски
+# --------------------------------------------------------------------------- #
+def validate_quad(q) -> list[list[float]]:
+    """4 точки [TL, TR, BR, BL] в долях кадра.
+
+    Проверяет конечность чисел, выпуклость и отсутствие самопересечений;
+    координаты мягко ограничиваются диапазоном [-1, 2].
+    """
+    if not isinstance(q, (list, tuple)) or len(q) != 4:
+        raise QuadError("Нужны 4 угла щита")
+    pts: list[list[float]] = []
+    for pt in q:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise QuadError("Некорректный угол щита")
+        try:
+            x, y = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError) as exc:
+            raise QuadError("Некорректный угол щита") from exc
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise QuadError("Некорректный угол щита")
+        pts.append([max(-1.0, min(2.0, x)), max(-1.0, min(2.0, y))])
+
+    crosses: list[float] = []
+    for i in range(4):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % 4]
+        x3, y3 = pts[(i + 2) % 4]
+        crosses.append((x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2))
+    if not (all(c > 1e-9 for c in crosses) or all(c < -1e-9 for c in crosses)):
+        raise QuadError("Углы щита должны образовывать выпуклый четырёхугольник без самопересечений")
+
+    area = 0.5 * abs(
+        sum(pts[i][0] * pts[(i + 1) % 4][1] - pts[(i + 1) % 4][0] * pts[i][1] for i in range(4))
+    )
+    if area < 1e-4:
+        raise QuadError("Область щита слишком мала")
+    return pts
+
+
+def decode_mask(data_url: str, shape) -> np.ndarray:
+    """data-URL PNG-маски → бинарная маска 0/255 размера изображения."""
+    if not isinstance(data_url, str) or "," not in data_url:
+        raise MaskError("Некорректная маска")
+    header, _, b64 = data_url.partition(",")
+    if not header.startswith("data:image/"):
+        raise MaskError("Некорректная маска")
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except Exception as exc:
+        raise MaskError("Некорректная маска") from exc
+    if not raw or len(raw) > MASK_MAX_BYTES:
+        raise MaskError("Некорректная маска")
+    try:
+        with Image.open(io.BytesIO(raw)) as m:
+            if m.width < 1 or m.height < 1 or m.width * m.height > MASK_MAX_PIXELS:
+                raise MaskError("Некорректная маска")
+            arr = np.array(m.convert("L"))
+    except MaskError:
+        raise
+    except Exception as exc:
+        raise MaskError("Некорректная маска") from exc
+    arr = cv2.resize(arr, (int(shape[1]), int(shape[0])), interpolation=cv2.INTER_LINEAR)
+    return (arr > 127).astype(np.uint8) * 255
+
+
+def dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Расширение маски (0…40 px) эллиптическим ядром."""
+    radius = max(0, min(40, int(radius)))
+    if radius <= 0:
+        return mask
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    return cv2.dilate(mask, kernel)
+
+
+# --------------------------------------------------------------------------- #
+# Инпейнтинг
+# --------------------------------------------------------------------------- #
 def lama_ready() -> bool:
     try:
         import simple_lama_inpainting  # noqa: F401
+
         return True
     except Exception:
         return False
@@ -63,37 +240,77 @@ def cuda_ready() -> bool:
     if _CUDA_CACHE is None:
         try:
             import torch
+
             _CUDA_CACHE = bool(torch.cuda.is_available())
         except Exception:
             _CUDA_CACHE = False
     return _CUDA_CACHE
 
 
-def inpaint(img: np.ndarray, mask: np.ndarray, engine: str) -> tuple[np.ndarray, str, str | None]:
+def composite_by_mask(
+    base: np.ndarray,
+    pred: np.ndarray,
+    mask: np.ndarray,
+    *,
+    sigma: float = 1.5,
+) -> np.ndarray:
+    """Накладывает pred на base только по маске; вне маски пиксели base не меняются."""
+    if base.shape != pred.shape:
+        raise ValueError("Размеры base и pred не совпадают")
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return base.copy()
+    H, W = base.shape[:2]
+    margin = int(math.ceil(4.0 * max(0.5, float(sigma)))) + 2
+    y0 = max(0, int(ys.min()) - margin)
+    y1 = min(H, int(ys.max()) + margin + 1)
+    x0 = max(0, int(xs.min()) - margin)
+    x1 = min(W, int(xs.max()) + margin + 1)
+    a = cv2.GaussianBlur(
+        mask[y0:y1, x0:x1].astype(np.float32) / 255.0, (0, 0), max(0.5, float(sigma))
+    )
+    out = base.copy()
+    one_minus = 1.0 - a
+    for c in range(3):
+        ch = (
+            base[y0:y1, x0:x1, c].astype(np.float32) * one_minus
+            + pred[y0:y1, x0:x1, c].astype(np.float32) * a
+        )
+        out[y0:y1, x0:x1, c] = np.clip(ch, 0, 255).astype(np.uint8)
+    return out
+
+
+def inpaint(
+    img: np.ndarray, mask: np.ndarray, engine: str, *, lama_side: int = LAMA_SIDE
+) -> tuple[np.ndarray, str, str | None]:
     """Возвращает (результат, использованный движок, предупреждение)."""
     note = None
+    mask = (mask > 127).astype(np.uint8) * 255
     if engine == "lama":
         if not lama_ready():
             engine, note = "opencv", "LaMa не установлена — использован OpenCV"
         else:
-            return _inpaint_lama(img, mask), "lama", None
+            return _inpaint_lama(img, mask, lama_side=lama_side), "lama", None
     radius = max(3, int(round(max(img.shape[:2]) / 700)))
     return cv2.inpaint(img, mask, radius, cv2.INPAINT_TELEA), "opencv", note
 
 
-def _inpaint_lama(img: np.ndarray, mask: np.ndarray) -> np.ndarray:
+def _inpaint_lama(img: np.ndarray, mask: np.ndarray, *, lama_side: int = LAMA_SIDE) -> np.ndarray:
     global _LAMA
     H, W = img.shape[:2]
-    scale = min(1.0, LAMA_SIDE / max(H, W))
+    scale = min(1.0, lama_side / max(H, W))
     if scale < 1.0:
         small = cv2.resize(img, (round(W * scale), round(H * scale)), interpolation=cv2.INTER_AREA)
-        small_m = cv2.resize(mask, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST)
+        small_m = cv2.resize(
+            mask, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST
+        )
     else:
         small, small_m = img, mask
 
     with _LAMA_LOCK:
         if _LAMA is None:
             from simple_lama_inpainting import SimpleLama
+
             _LAMA = SimpleLama()
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         out = _LAMA(Image.fromarray(rgb), Image.fromarray(small_m).convert("L"))
@@ -102,75 +319,155 @@ def _inpaint_lama(img: np.ndarray, mask: np.ndarray) -> np.ndarray:
     out = cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
     if scale < 1.0:
         out = cv2.resize(out, (W, H), interpolation=cv2.INTER_CUBIC)
-        # вне маски сохраняем оригинальные пиксели, шов прячем растушёвкой 1.5px
-        a = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 1.5)[..., None]
-        out = np.clip(img.astype(np.float32) * (1 - a) + out.astype(np.float32) * a, 0, 255).astype(np.uint8)
-    return out
+    # Всегда возвращаем оригинальные пиксели вне маски: выход инпейнтера
+    # (LaMa или диффузионной модели) может слегка менять незамаскированную область.
+    return composite_by_mask(img, out, mask, sigma=1.5)
 
 
+# --------------------------------------------------------------------------- #
+# Композитинг
+# --------------------------------------------------------------------------- #
 DEFAULT_PARAMS = {"color": 70, "light": 55, "grain": 30, "blur": 0.6, "feather": 6, "opacity": 100}
 
 
-def compose(base: np.ndarray, repl: np.ndarray, quad: list, p: dict, scale: float = 1.0) -> np.ndarray:
-    """quad — 4 нормализованные точки [TL,TR,BR,BL]; scale — preview/full для px-параметров."""
+def compose(
+    base: np.ndarray, repl: np.ndarray, quad: list, p: dict, scale: float = 1.0
+) -> np.ndarray:
+    """Вставка replacement в quad (гомография) с цветокоррекцией и растушёвкой.
+
+    quad — 4 нормализованные точки [TL,TR,BR,BL]; scale — preview/full для px-параметров.
+    Обработка идёт только по ROI (bbox quad + отступ под растушёвку/освещение),
+    поэтому память и время не зависят от площади всего кадра.
+    """
     H, W = base.shape[:2]
     dst = np.float32([[float(x) * W, float(y) * H] for x, y in quad])
-    if cv2.contourArea(dst) < 25:
+    if len(dst) != 4 or cv2.contourArea(dst) < 25:
         raise ValueError("Область щита слишком мала или вырождена")
-    rh, rw = repl.shape[:2]
-    src = np.float32([[0, 0], [rw - 1, 0], [rw - 1, rh - 1], [0, rh - 1]])
-    M = cv2.getPerspectiveTransform(src, dst)
-    warped = cv2.warpPerspective(repl, M, (W, H), flags=cv2.INTER_LINEAR)
 
-    qm = np.zeros((H, W), np.uint8)
-    cv2.fillPoly(qm, [dst.astype(np.int32)], 255)
+    opacity = max(0.0, min(1.0, float(p.get("opacity", 100)) / 100.0))
+    if opacity <= 0.0:
+        return base.copy()
+
+    k_color = max(0.0, min(1.0, float(p.get("color", 0)) / 100.0))
+    k_light = max(0.0, min(1.0, float(p.get("light", 0)) / 100.0))
+    f = max(0.0, float(p.get("feather", 0)) * scale)
+    sigma_light = max(W, H) / 45.0
+    blur_px = max(0.0, float(p.get("blur", 0)) * scale)
+    grain = max(0.0, min(1.0, float(p.get("grain", 0)) / 100.0))
+
+    # Отступ ROI: гауссианы в OpenCV используют ядро радиуса ~4σ.
+    margin = 2
+    if f > 0.3:
+        margin = max(margin, int(math.ceil(4.0 * f)) + 2)
+    if k_light > 0:
+        margin = max(margin, int(math.ceil(4.0 * sigma_light)) + 2)
+    x0 = max(0, int(math.floor(float(dst[:, 0].min()))) - margin)
+    x1 = min(W, int(math.ceil(float(dst[:, 0].max()))) + margin)
+    y0 = max(0, int(math.floor(float(dst[:, 1].min()))) - margin)
+    y1 = min(H, int(math.ceil(float(dst[:, 1].max()))) + margin)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("Область щита вне кадра")
+    rw, rh = x1 - x0, y1 - y0
+
+    # Префильтрация замены, если она заметно крупнее целевого щита:
+    # убирает алиасинг предпросмотра и ускоряет warp.
+    target_w = 0.5 * (
+        float(np.hypot(*(dst[1] - dst[0]))) + float(np.hypot(*(dst[2] - dst[3])))
+    )
+    target_h = 0.5 * (
+        float(np.hypot(*(dst[3] - dst[0]))) + float(np.hypot(*(dst[2] - dst[1])))
+    )
+    repl_work = repl
+    oh, ow = repl.shape[:2]
+    max_w = max(8, int(math.ceil(target_w * 2.0)))
+    max_h = max(8, int(math.ceil(target_h * 2.0)))
+    if ow > max_w or oh > max_h:
+        nw, nh = min(ow, max_w), min(oh, max_h)
+        if nw != ow or nh != oh:
+            repl_work = cv2.resize(repl, (nw, nh), interpolation=cv2.INTER_AREA)
+            oh, ow = nh, nw
+
+    src = np.float32([[0, 0], [ow - 1, 0], [ow - 1, oh - 1], [0, oh - 1]])
+    M = cv2.getPerspectiveTransform(src, dst)
+    T = np.array([[1.0, 0.0, -float(x0)], [0.0, 1.0, -float(y0)], [0.0, 0.0, 1.0]])
+    warped = cv2.warpPerspective(
+        repl_work, T @ M.astype(np.float64), (rw, rh), flags=cv2.INTER_LINEAR
+    )
+
+    qm = np.zeros((rh, rw), np.uint8)
+    dst_roi = dst - np.float32([x0, y0])
+    cv2.fillPoly(qm, [dst_roi.astype(np.int32)], 255)
     sel = qm > 0
     if not sel.any():
         raise ValueError("Область щита вне кадра")
 
-    k_color = float(p.get("color", 0)) / 100.0
-    k_light = float(p.get("light", 0)) / 100.0
-    lab_w = cv2.cvtColor(warped, cv2.COLOR_BGR2LAB).astype(np.float32)
-    lab_b = None
-    if k_color > 0 or k_light > 0:
-        lab_b = cv2.cvtColor(base, cv2.COLOR_BGR2LAB).astype(np.float32)
+    base_roi = np.ascontiguousarray(base[y0:y1, x0:x1])
 
-    if k_color > 0:  # перенос статистики цвета (Reinhard, LAB) по области щита
+    if k_color > 0:
+        # Перенос статистики цвета (Reinhard, LAB) по области щита.
+        lab_w = cv2.cvtColor(warped, cv2.COLOR_BGR2LAB)
+        lab_b = cv2.cvtColor(base_roi, cv2.COLOR_BGR2LAB)
         for c in range(3):
-            wv, bv = lab_w[..., c][sel], lab_b[..., c][sel]
-            mw, sw = float(wv.mean()), float(wv.std()) + 1e-6
-            mb, sb = float(bv.mean()), float(bv.std()) + 1e-6
-            gain = (1 - k_color) + k_color * (sb / sw)
-            lab_w[..., c] = (lab_w[..., c] - mw) * gain + mw + k_color * (mb - mw)
+            wv = lab_w[..., c][sel]
+            bv = lab_b[..., c][sel]
+            mw = float(wv.mean())
+            sw = float(wv.std()) + 1e-6
+            mb = float(bv.mean())
+            sb = float(bv.std()) + 1e-6
+            gain = (1.0 - k_color) + k_color * (sb / sw)
+            v = lab_w[..., c].astype(np.float32)
+            v = (v - mw) * gain + mw + k_color * (mb - mw)
+            lab_w[..., c] = np.clip(v, 0, 255).astype(np.uint8)
+            del v
+        warped = cv2.cvtColor(lab_w, cv2.COLOR_LAB2BGR)
+        del lab_w, lab_b
 
-    if k_light > 0:  # перенос локального освещения (затенения) со старого щита
-        Lb = lab_b[..., 0]
+    if k_light > 0:
+        # Перенос локального освещения (затенения) со старого щита.
+        base_lab = cv2.cvtColor(base_roi, cv2.COLOR_BGR2LAB)
+        Lb = base_lab[..., 0].astype(np.float32)
+        del base_lab
         m = sel.astype(np.float32)
-        sigma = max(W, H) / 45.0
-        num = cv2.GaussianBlur(Lb * m, (0, 0), sigma)
-        den = cv2.GaussianBlur(m, (0, 0), sigma) + 1e-6
+        num = cv2.GaussianBlur(Lb * m, (0, 0), sigma_light)
+        den = cv2.GaussianBlur(m, (0, 0), sigma_light) + 1e-6
         shade = np.clip(Lb / (num / den + 1e-6), 0.45, 1.7)
-        lab_w[..., 0] *= (1 - k_light) + k_light * shade
+        del Lb, m, num, den
+        wlab = cv2.cvtColor(warped, cv2.COLOR_BGR2LAB)
+        L = wlab[..., 0].astype(np.float32)
+        L *= (1.0 - k_light) + k_light * shade
+        wlab[..., 0] = np.clip(L, 0, 255).astype(np.uint8)
+        warped = cv2.cvtColor(wlab, cv2.COLOR_LAB2BGR)
+        del wlab, L, shade
 
-    warped = cv2.cvtColor(np.clip(lab_w, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+    if blur_px > 0.05:
+        warped = cv2.GaussianBlur(warped, (0, 0), blur_px)
 
-    b = float(p.get("blur", 0)) * scale
-    if b > 0.05:
-        warped = cv2.GaussianBlur(warped, (0, 0), b)
-
-    g = float(p.get("grain", 0)) / 100.0
-    if g > 0:
-        gray = cv2.cvtColor(base, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    if grain > 0:
+        gray = cv2.cvtColor(base_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
         ref = gray - cv2.GaussianBlur(gray, (0, 0), 1.2)
-        sigma_n = g * float(np.clip(ref[sel].std(), 1.5, 10.0))
-        noise = np.random.default_rng(7).normal(0, sigma_n, (H, W, 1)).astype(np.float32)
-        warped = np.clip(warped.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        sigma_n = grain * float(np.clip(ref[sel].std(), 1.5, 10.0))
+        noise = np.random.default_rng(7).normal(0, sigma_n, (rh, rw)).astype(np.float32)
+        for c in range(3):
+            ch = warped[..., c].astype(np.float32) + noise
+            warped[..., c] = np.clip(ch, 0, 255).astype(np.uint8)
+            del ch
+        del gray, ref, noise
 
     alpha = qm.astype(np.float32) / 255.0
-    f = float(p.get("feather", 0)) * scale
+    del qm
     if f > 0.3:
         alpha = cv2.GaussianBlur(alpha, (0, 0), f)
-    alpha = np.clip(alpha * (float(p.get("opacity", 100)) / 100.0), 0, 1)[..., None]
+    if opacity < 1.0:
+        alpha *= opacity
 
-    out = base.astype(np.float32) * (1 - alpha) + warped.astype(np.float32) * alpha
-    return np.clip(out, 0, 255).astype(np.uint8)
+    out = base.copy()
+    out_roi = out[y0:y1, x0:x1]
+    one_minus = 1.0 - alpha
+    for c in range(3):
+        ch = (
+            base_roi[..., c].astype(np.float32) * one_minus
+            + warped[..., c].astype(np.float32) * alpha
+        )
+        out_roi[..., c] = np.clip(ch, 0, 255).astype(np.uint8)
+        del ch
+    return out

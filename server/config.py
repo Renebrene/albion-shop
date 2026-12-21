@@ -1,0 +1,52 @@
+"""Настройки приложения (переменные окружения / .env).
+
+Поля называются так же, как переменные окружения, чтобы pydantic-settings
+читал их напрямую (STUDIO_TEMP, STUDIO_PREVIEW, COMFYUI_URL, ...).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = Path(__file__).resolve().parent.parent
+
+DEFAULT_NEGATIVE = "blurry, low quality, artifacts, watermark, text, distorted"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=True,
+    )
+
+    # --- хранилище и лимиты ---
+    STUDIO_TEMP: Path = ROOT / "temp"
+    STUDIO_MAX_UPLOAD_MB: int = Field(40, ge=1, le=512)
+    STUDIO_MAX_PIXELS: int = Field(60_000_000, ge=1_000_000, le=400_000_000)
+    STUDIO_MAX_SIDE: int = Field(4096, ge=512, le=8192)
+    STUDIO_PREVIEW: int = Field(1400, ge=256, le=4096)
+    STUDIO_HISTORY_LIMIT: int = Field(10, ge=1, le=50)
+
+    # --- конкурентность ---
+    # Сколько тяжёлых композитов (preview/export) считается одновременно.
+    STUDIO_COMPOSE_CONCURRENCY: int = Field(2, ge=1, le=32)
+    # Сколько задач одновременно отправляется в ComfyUI (GPU-нагрузка).
+    STUDIO_COMFY_CONCURRENCY: int = Field(1, ge=1, le=8)
+
+    # --- ComfyUI ---
+    COMFYUI_URL: str = "http://127.0.0.1:8188"
+    COMFYUI_CHECKPOINT: str = ""
+    COMFYUI_NEGATIVE: str = DEFAULT_NEGATIVE
+    COMFYUI_TIMEOUT: float = Field(240.0, ge=5.0, le=3600.0)
+
+    # --- прочее ---
+    STUDIO_ENABLE_DOCS: bool = False
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return int(self.STUDIO_MAX_UPLOAD_MB) * 1024 * 1024
