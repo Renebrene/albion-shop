@@ -30,7 +30,7 @@ const els = {};
  'btnRunPrompt','comfyHint','cleanHistory','btnCleanUndo','btnCleanRedo',
  'replDrop','replThumb','replEmpty','btnReplPick','btnQuadReset',
  'gateHint','replGate','rngColor','valColor','rngLight','valLight','rngGrain','valGrain','rngBlur','valBlur',
- 'rngFeather','valFeather','rngOpacity','valOpacity','fmtSel','btnExport2','btnCleanDl','tempNote',
+ 'rngFeather','valFeather','rngOpacity','valOpacity','fmtSel','btnExport2','btnCleanDl','tempNote','btnParamsReset',
  'btnJobCancel',
  'toasts','confirmBox','confirmTitle','confirmText','confirmOk','confirmCancel','fileSource','fileRepl']
  .forEach(id => els[id] = $(id));
@@ -247,6 +247,15 @@ function tickUi(t) {
   if (uiAnimating()) requestUi();
 }
 const quadScreen = () => S.quad.map(q => [V.ox + q[0] * V.iw * V.k, V.oy + q[1] * V.ih * V.k]);
+function quadConvex(q) {
+  let pos = 0, neg = 0;
+  for (let i = 0; i < 4; i++) {
+    const [x1, y1] = q[i], [x2, y2] = q[(i + 1) % 4], [x3, y3] = q[(i + 2) % 4];
+    const cr = (x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2);
+    if (cr > 1e-9) pos++; else if (cr < -1e-9) neg++;
+  }
+  return pos === 4 || neg === 4;
+}
 function pointInPoly(x, y, pts) {
   let inside = false;
   for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
@@ -689,8 +698,9 @@ els.cvUi.addEventListener('pointermove', e => {
     const last = st.pts[st.pts.length - 1];
     if (Math.hypot(p.ix - last[0], p.iy - last[1]) > 1.2) { st.pts.push([p.ix, p.iy]); replayStrokes(); }
   } else if (drag.type === 'corner') {
-    S.quad[drag.i] = [clamp(p.nx, -.6, 1.6), clamp(p.ny, -.6, 1.6)];
-    scheduleCompose();
+    const q = S.quad.slice();
+    q[drag.i] = [clamp(p.nx, -.6, 1.6), clamp(p.ny, -.6, 1.6)];
+    if (quadConvex(q)) { S.quad = q; scheduleCompose(); }
   } else if (drag.type === 'move') {
     const dx = p.nx - drag.last.nx, dy = p.ny - drag.last.ny;
     S.quad = S.quad.map(q => [clamp(q[0] + dx, -.6, 1.6), clamp(q[1] + dy, -.6, 1.6)]);
@@ -729,6 +739,14 @@ bindRange(els.rngDenoise, els.valDenoise, v => v + '%', () => {});
  ['rngFeather','valFeather','feather',v=>v+' px'],['rngOpacity','valOpacity','opacity',v=>v+'%']]
  .forEach(([rid, oid, key, fmt]) =>
    bindRange(els[rid], els[oid], fmt, v => { S.params[key] = v; scheduleCompose(); }));
+
+els.btnParamsReset.addEventListener('click', () => {
+  const def = { color: 70, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100 };
+  [['rngColor', 'color'], ['rngLight', 'light'], ['rngGrain', 'grain'],
+   ['rngBlur', 'blur'], ['rngFeather', 'feather'], ['rngOpacity', 'opacity']]
+    .forEach(([id, key]) => { els[id].value = def[key]; els[id].dispatchEvent(new Event('input')); });
+  toast('info', 'Параметры замены сброшены');
+});
 
 /* ═══ прочие контролы ═══ */
 function undoStroke() {

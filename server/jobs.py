@@ -97,7 +97,9 @@ class JobService:
     ) -> dict[str, Any]:
         job_id = uuid.uuid4().hex
         self.storage.create_job(job_id, sid, owner, kind)
-        if self._sems.get(kind, asyncio.Semaphore(1)).locked() or (gpu and self._gpu.locked()):
+        if gpu and self._gpu.locked():
+            self.storage.update_job(job_id, stage="в очереди: ждёт GPU")
+        elif self._sems.get(kind, asyncio.Semaphore(1)).locked():
             self.storage.update_job(job_id, stage="в очереди: ждёт слот")
         cancel = threading.Event()
 
@@ -148,7 +150,9 @@ class JobService:
     ) -> None:
         sem = self._sems.get(kind, asyncio.Semaphore(1))
         try:
-            if sem.locked() or (gpu and self._gpu.locked()):
+            if gpu and self._gpu.locked():
+                self.storage.update_job(job_id, stage="в очереди: ждёт GPU")
+            elif sem.locked():
                 self.storage.update_job(job_id, stage="в очереди: ждёт слот")
             async with sem:
                 if not gpu:

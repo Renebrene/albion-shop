@@ -55,7 +55,7 @@ log = logging.getLogger("server")
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
 ALLOWED_FILES = frozenset(
-    {"source.png", "cleaned.png", "replacement.png", "preview.jpg", "mask.png"}
+    {"source.png", "cleaned.png", "replacement.png", "preview.jpg", "mask.png", "occluder.png"}
 )
 OWNER_RE = re.compile(r"^[0-9A-Za-z_.@-]{1,80}$")
 JOB_TERMINAL = ("done", "error", "cancelled")
@@ -111,9 +111,19 @@ class ComposeBody(BaseModel):
         return pipeline.validate_quad(v)
 
 
-class ExportBody(ComposeBody):
+class ExportBody(BaseModel):
+    # Необязательные поля: если не переданы, экспорт использует последнюю
+    # спецификацию сессии (quad/params/occluder), сохранённую compose.
+    quad: list[list[float]] | None = None
+    params: ComposeParams | None = None
+    occluder: str | None = None
     fmt: Literal["png", "jpeg"] = "png"
     base: Literal["current", "source", "cleaned"] = "current"
+
+    @field_validator("quad")
+    @classmethod
+    def _valid_quad(cls, v: list[list[float]] | None) -> list[list[float]] | None:
+        return pipeline.validate_quad(v) if v is not None else None
 
 
 class PinBody(BaseModel):
@@ -203,7 +213,14 @@ def _session_state(s: Session, hist: dict[str, Any] | None = None) -> dict[str, 
         "params": s.params,
         "files": {
             name: _file_url(s, name)
-            for name in ("source.png", "replacement.png", "cleaned.png", "preview.jpg", "mask.png")
+            for name in (
+                "source.png",
+                "replacement.png",
+                "cleaned.png",
+                "preview.jpg",
+                "mask.png",
+                "occluder.png",
+            )
         },
         "history": hist,
     }
@@ -249,7 +266,6 @@ def build_router(svc: AppServices) -> APIRouter:
         return job
 
     def job_payload(job: dict[str, Any]) -> dict[str, Any]:
-        """Задача + позиция в очереди (1 — следующая) для сообщения клиенту."""
         out = dict(job)
         position = 0
         if job["status"] == "queued":
@@ -264,6 +280,32 @@ def build_router(svc: AppServices) -> APIRouter:
                 position = ids.index(job["id"]) + 1
         out["queue_position"] = position
         return out
+
+    def resolve_occluder(s: Session, raw: str | None, shape: tuple[int, ...]) -> np.ndarray | None:
+        """Окклюдер в трёх состояниях.
+
+        - строка маски: применить и сохранить в сессии (occluder.png);
+        - пустая строка: очистить сохранённый окклюдер;
+        - None: использовать сохранённую спецификацию сессии.
+        """
+        path = s.dir / "occluder.png"
+        if raw == "":
+            path.unlink(missing_ok=True)
+            return None
+        if raw:
+            occ = pipeline.decode_mask(raw, shape)
+            pipeline.imwrite(path, occ)
+            return occ
+        if path.is_file():
+            occ = pipeline.imread(path)
+            if occ.ndim == 3:
+                occ = cv2.cvtColor(occ, cv2.COLOR_BGR2GRAY)
+            if occ.shape[:2] != tuple(shape[:2]):
+                occ = cv2.resize(
+                    occ, (int(shape[1]), int(shape[0])), interpolation=cv2.INTER_NEAREST
+                )
+            return occ
+        return None
 
     @router.get("/caps")
     async def api_caps(force: int = 0) -> dict[str, Any]:
@@ -502,7 +544,7 @@ def build_router(svc: AppServices) -> APIRouter:
                 raise HTTPException(409, "Сначала загрузите фото для замены")
             base = pipeline.imread(s.base_path())
             repl = pipeline.imread(rp)
-            occluder = pipeline.decode_mask(body.occluder, base.shape) if body.occluder else None
+            occluder = resolve_occluder(s, body.occluder, base.shape)
             t0 = time.perf_counter()
             with svc.compose_sem:
                 try:
@@ -528,20 +570,25 @@ def build_router(svc: AppServices) -> APIRouter:
     @router.post("/s/{sid}/export")
     def api_export(sid: str, body: ExportBody, owner: str = Depends(owner_of)) -> FileResponse:
         s = store.get(sid, owner)
-        params = body.params.model_dump()
         with s.lock:
+            quad = body.quad if body.quad is not None else s.quad
+            if quad is None:
+                raise HTTPException(422, "Сначала задайте углы щита")
+            params = (
+                body.params.model_dump()
+                if body.params is not None
+                else (s.params or dict(pipeline.DEFAULT_PARAMS))
+            )
             rp = s.dir / "replacement.png"
             if not rp.is_file():
                 raise HTTPException(409, "Сначала загрузите фото для замены")
             base = pipeline.imread(_base_file(s, body.base))
             repl = pipeline.imread(rp)
-            occluder = pipeline.decode_mask(body.occluder, base.shape) if body.occluder else None
+            occluder = resolve_occluder(s, body.occluder, base.shape)
             t0 = time.perf_counter()
             with svc.compose_sem:
                 try:
-                    out = pipeline.compose(
-                        base, repl, body.quad, params, scale=1.0, occluder=occluder
-                    )
+                    out = pipeline.compose(base, repl, quad, params, scale=1.0, occluder=occluder)
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
             ms = int((time.perf_counter() - t0) * 1000)

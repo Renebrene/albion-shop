@@ -112,7 +112,7 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (87 тестов, ~90% строк)
+make test        # pytest с покрытием (89 тестов, ~90% строк)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
 make fmt         # автоисправление ruff
 make bench       # scripts/bench_compose.py — время и пик RSS

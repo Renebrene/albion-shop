@@ -406,6 +406,16 @@ def compose(
     if x1 <= x0 or y1 <= y0:
         raise ValueError("Область щита вне кадра")
     rw, rh = x1 - x0, y1 - y0
+    # Окклюдер (провода/ветки поверх щита) готовим один раз по ROI:
+    # он и обнуляет альфу, и исключается из статистики цвета/освещения.
+    occ_alpha = None
+    if occluder is not None:
+        occ = occluder
+        if occ.ndim == 3:
+            occ = cv2.cvtColor(occ, cv2.COLOR_BGR2GRAY)
+        if occ.shape[:2] != (H, W):
+            occ = cv2.resize(occ, (W, H), interpolation=cv2.INTER_NEAREST)
+        occ_alpha = np.clip(occ[y0:y1, x0:x1].astype(np.float32) / 255.0, 0.0, 1.0)
 
     # Префильтрация замены, если она заметно крупнее целевого щита:
     # убирает алиасинг предпросмотра и ускоряет warp.
@@ -434,6 +444,10 @@ def compose(
     sel = qm > 0
     if not sel.any():
         raise ValueError("Область щита вне кадра")
+    # Статистика цвета/освещения не учится на проводах и ветках поверх щита.
+    stats_sel = sel if occ_alpha is None else (sel & (occ_alpha <= 0.5))
+    if not stats_sel.any():
+        stats_sel = sel
 
     base_roi = np.ascontiguousarray(base[y0:y1, x0:x1])
 
@@ -442,8 +456,8 @@ def compose(
         lab_w = cv2.cvtColor(warped, cv2.COLOR_BGR2LAB)
         lab_b = cv2.cvtColor(base_roi, cv2.COLOR_BGR2LAB)
         for c in range(3):
-            wv = lab_w[..., c][sel]
-            bv = lab_b[..., c][sel]
+            wv = lab_w[..., c][stats_sel]
+            bv = lab_b[..., c][stats_sel]
             mw = float(wv.mean())
             sw = float(wv.std()) + 1e-6
             mb = float(bv.mean())
@@ -496,7 +510,7 @@ def compose(
     if grain > 0:
         gray = cv2.cvtColor(base_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
         ref = gray - cv2.GaussianBlur(gray, (0, 0), 1.2)
-        sigma_n = grain * float(np.clip(ref[sel].std(), 1.5, 10.0))
+        sigma_n = grain * float(np.clip(ref[stats_sel].std(), 1.5, 10.0))
         rng = np.random.default_rng(7)
         noise = np.asarray(rng.normal(0, sigma_n, (rh, rw)), dtype=np.float32)
         for c in range(3):
@@ -511,13 +525,9 @@ def compose(
         alpha = np.asarray(cv2.GaussianBlur(alpha, (0, 0), f), dtype=np.float32)
     if opacity < 1.0:
         alpha *= opacity
-    if occluder is not None:
-        occ = occluder
-        if occ.shape[:2] != (H, W):
-            occ = cv2.resize(occ, (W, H), interpolation=cv2.INTER_NEAREST)
-        occ_roi = occ[y0:y1, x0:x1]
-        alpha *= 1.0 - np.clip(occ_roi.astype(np.float32) / 255.0, 0.0, 1.0)
-        del occ_roi
+    if occ_alpha is not None:
+        alpha *= 1.0 - occ_alpha
+        del occ_alpha
 
     out = base.copy()
     out_roi = out[y0:y1, x0:x1]
