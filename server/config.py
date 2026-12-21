@@ -28,6 +28,13 @@ class Settings(BaseSettings):
 
     # --- хранилище и лимиты ---
     STUDIO_TEMP: Path = ROOT / "temp"
+    # SQLite с метаданными сессий и задач (по умолчанию внутри каталога сессий).
+    STUDIO_DB: Path | None = None
+    # Время жизни черновиков и закреплённых сессий, дни (0 — не удалять по TTL).
+    STUDIO_TTL_DRAFTS_DAYS: float = Field(7.0, ge=0, le=3650)
+    STUDIO_TTL_PINNED_DAYS: float = Field(30.0, ge=0, le=3650)
+    # Общая квота каталога сессий, ГБ (0 — без квоты).
+    STUDIO_MAX_GB: float = Field(10.0, ge=0, le=100_000)
     STUDIO_MAX_UPLOAD_MB: int = Field(40, ge=1, le=512)
     STUDIO_MAX_PIXELS: int = Field(60_000_000, ge=1_000_000, le=400_000_000)
     STUDIO_MAX_SIDE: int = Field(4096, ge=512, le=8192)
@@ -65,3 +72,11 @@ class Settings(BaseSettings):
     @property
     def max_json_bytes(self) -> int:
         return int(self.STUDIO_MAX_JSON_MB) * 1024 * 1024
+
+    @property
+    def db_path(self) -> Path:
+        return Path(self.STUDIO_DB) if self.STUDIO_DB else Path(self.STUDIO_TEMP) / "studio.db"
+
+    @property
+    def max_storage_bytes(self) -> int:
+        return int(float(self.STUDIO_MAX_GB) * 1024**3)

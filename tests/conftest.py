@@ -71,6 +71,7 @@ def decode_image(data: bytes) -> np.ndarray:
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "STUDIO_TEMP": tmp_path / "temp",
+        "STUDIO_DB": tmp_path / "studio.db",
         "STUDIO_ENABLE_DOCS": False,
         "STUDIO_MAX_UPLOAD_MB": 2,
         "STUDIO_MAX_PIXELS": 4_000_000,

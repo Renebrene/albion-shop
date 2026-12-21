@@ -6,39 +6,47 @@
 2. **Замена картинки на щите** — вставка нового изображения по 4 углам (гомография OpenCV) с живой подгонкой цвета, освещения, зерна и растушёвки.
 3. **Сравнение «до/после» и экспорт** результата в полном разрешении (PNG/JPEG) по актуальной спецификации `{base, quad, params, fmt}`.
 
-> **Статус:** завершены **этап 0** (база, тесты, линтеры, CI) и **этап 1** —
-> milestone **M1 «Надёжный MVP»**. Рабочее название UI — «Щит·Студия».
-> Следующий шаг — этап 2: SQLite-персистентность сессий, задачи с прогрессом/отменой,
-> TTL/квоты, полноценные владельцы сессий и API v1. Дорожная карта —
-> [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md).
+> **Статус:** завершены **этапы 0–2**: база/тесты/линтеры/CI, **M1 «Надёжный MVP»** и
+> **M2 «Работа не теряется»** (SQLite-персистентность, владельцы сессий, задачи с
+> прогрессом/отменой, TTL/квоты, JSON-логи). Рабочее название UI — «Щит·Студия».
+> Следующий шаг — этап 3: качество удаления, ComfyUI-адаптер v2 и провайдеры
+> инпейнтинга. Дорожная карта — [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md).
 
 ## Документация проекта
 
 | Документ | Что внутри |
 |---|---|
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Актуальная архитектура M1 (модули, API v1, многоклиентность и конкурентность) + разбор базовой версии v0.1 |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Актуальная архитектура M2 (модули, API v1, многоклиентность и конкурентность) + разбор базовой версии v0.1 |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Развёртывание M1: Docker CPU/GPU, настройки, LAN, обновление, ограничения |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Пошаговый план до продакшена, статусы этапов 0–1, требования multi-client |
 | [`docs/REVIEW.md`](docs/REVIEW.md) | Рекомендации и находки ревью v0.1 (F-01…F-22) с приоритетами |
 
-## Возможности M1
+## Возможности M2
 
+- **Работа не теряется:** метаданные сессий и задач в SQLite (`STUDIO_TEMP/studio.db`), сессии восстанавливаются после рестарта сервера, `localStorage` возвращает последнюю сессию после перезагрузки страницы (слоты, углы, слайдеры, история).
+- **Владельцы сессий:** у каждой сессии есть `owner` (пока `X-Owner`/`STUDIO_DEFAULT_OWNER`), чужая сессия/файл/задача отвечают 404; список `GET /api/v1/sessions` — только свои.
+- **Задачи с прогрессом:** `POST .../jobs/inpaint` и `.../jobs/inpaint-prompt` → `202 {job_id}`, статус/прогресс/стадия, отмена, SSE-события; в UI — прогресс и кнопка «Отменить». Задачи переживают рестарт как «прервано» и не смешиваются между сессиями.
+- **TTL и квоты:** `STUDIO_TTL_DRAFTS_DAYS`, `STUDIO_TTL_PINNED_DAYS`, `STUDIO_MAX_GB`, закрепление сессии; фоновая очистка при старте и раз в час, `GET /system/storage`, `POST /system/cleanup`; при переполнении загрузка получает 507.
+- **Наблюдаемость:** JSON-логи с `request_id` (`X-Request-ID`), `owner`, `sid`, `job_id`, таймингами; `GET /readyz` (БД + диск + последний статус ComfyUI); OpenAPI по `STUDIO_ENABLE_DOCS`.
 - **Безопасные загрузки:** только JPG/PNG/WebP, проверка лимита пикселей до декодирования, EXIF-ориентация, альфа на белом фоне, лимит размера по `Content-Length` и потоково (413), понятные 422 на битые файлы/JSON/маски/quad.
-- **История очистки:** шаги `history/step_XXXX.png` + `history.json`, `GET/POST` API, кнопки Undo/Redo в UI; новый инпейнт после отмены отбрасывает redo-ветку; глубина ограничена `STUDIO_HISTORY_LIMIT`.
+- **История очистки:** шаги `history/step_XXXX.png` + `history.json`, Undo/Redo в UI; новый инпейнт после отмены отбрасывает redo-ветку; глубина ограничена `STUDIO_HISTORY_LIMIT`.
 - **Экспорт по спецификации:** `POST /api/v1/s/{sid}/export` принимает `{base, quad, params, fmt}` и не зависит от последнего сохранённого compose; файл удаляется после отдачи.
-- **Клиент без гонок:** `epoch` + `AbortController` для compose/inpaint/prompt, коалесцирующий live-предпросмотр, dirty-флаг отрисовки вместо постоянного `requestAnimationFrame`, redo штрихов маски.
-- **Память под контролем:** композит считается по ROI (bbox quad + отступы), поле освещения — на уменьшенной копии; на 4096×2731 замер даёт ~0,8 с и пик RSS ~435 МБ.
-- **Композит и preview согласованы:** общий код `pipeline.compose`, предпросмотр — тот же рецепт в масштабе `STUDIO_PREVIEW`.
-- **Многоклиентная основа:** у каждой сессии свои каталог/файлы, `owner`, `RLock`; глобальные семафоры на CPU-композит, inpaint и ComfyUI; настройки лимитов через окружение.
-- **Фронтенд без сборщика:** self-hosted шрифты (без Google Fonts), доступность (aria-label, фокус-ловушка в модалке), корректные disabled-состояния.
+- **Клиент без гонок:** `epoch` + `AbortController`, коалесцирующий live-предпросмотр, dirty-флаг отрисовки, redo штрихов маски.
+- **Память под контролем:** композит по ROI, поле освещения на уменьшенной копии; на 4096×2731 ~0,72 с и пик RSS ~437 МБ.
+- **Многоклиентная основа:** изоляция каталогов, per-session `RLock`, семафоры на CPU-композит/inpaint/ComfyUI, задачи в очереди по видам.
+- **Фронтенд без сборщика:** self-hosted шрифты, доступность (aria-label, фокус-ловушка), корректные disabled-состояния.
 
 ## Структура репозитория
 
 ```
 albion-shop/
 ├── server/
-│   ├── config.py            # pydantic-settings: лимиты, конкурентность, ComfyUI
-│   ├── sessions.py          # Session (owner, RLock) и SessionStore (temp/<sid>)
+│   ├── config.py            # pydantic-settings: лимиты, конкурентность, TTL/квоты, ComfyUI
+│   ├── storage.py           # SQLite: метаданные сессий и задач (jobs), WAL
+│   ├── sessions.py          # Session (owner, RLock) и SessionStore (temp/<sid>, восстановление)
+│   ├── jobs.py              # фоновые задачи: прогресс, отмена, семафоры по видам
+│   ├── maintenance.py       # диск: учёт, TTL, квота, очистка
+│   ├── logging_setup.py     # JSON-логи + контекст request_id/owner/sid/job_id
 │   ├── history.py           # история очистки: apply/undo/redo, атомарные файлы
 │   ├── pipeline.py          # загрузка/валидация, inpaint (LaMa/OpenCV), compose
 │   ├── comfy.py             # HTTP-клиент ComfyUI (уникальные имена, семафор)
@@ -99,7 +107,7 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (65 тестов на M1, ~91% строк)
+make test        # pytest с покрытием (76 тестов, ~91% строк)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
 make fmt         # автоисправление ruff
 make bench       # scripts/bench_compose.py — время и пик RSS
@@ -119,16 +127,24 @@ ESLint, сборка Docker-образа со smoke-проверкой `/healthz
 | Метод и путь | Назначение |
 |---|---|
 | `GET /healthz` | liveness: `{"ok": true}` |
+| `GET /readyz` | готовность: БД, запись на диск, последний статус ComfyUI |
 | `GET /api/v1/caps?force=0` | возможности: LaMa (пакет/веса), CUDA, ComfyUI, модель |
 | `POST /api/v1/s` | создать сессию (multipart `file` → `source.png`) |
+| `GET /api/v1/sessions` | список своих сессий (файлы, quad, params, история) |
+| `GET /api/v1/s/{sid}` | полное состояние сессии (восстановление UI) |
 | `POST /api/v1/s/{sid}/repl` | загрузить замену (`replacement.png`) |
-| `POST /api/v1/s/{sid}/inpaint` | удаление по маске `{mask, engine, dilate}` |
-| `POST /api/v1/s/{sid}/inpaint-prompt` | генерация ComfyUI `{prompt, mask?, steps, denoise, seed, dilate}` |
+| `POST /api/v1/s/{sid}/inpaint` | удаление по маске `{mask, engine, dilate}` (синхронно) |
+| `POST /api/v1/s/{sid}/inpaint-prompt` | генерация ComfyUI `{prompt, mask?, steps, denoise, seed, dilate}` (синхронно) |
+| `POST /api/v1/s/{sid}/jobs/inpaint`, `.../jobs/inpaint-prompt` | те же операции как фоновые задачи: `202 {job_id}` |
+| `GET /api/v1/jobs/{id}`, `POST .../cancel`, `GET .../events` | статус/прогресс, отмена, SSE |
 | `POST /api/v1/s/{sid}/compose` | live-предпросмотр `{quad, params}` → `preview.jpg` |
 | `POST /api/v1/s/{sid}/export` | экспорт `{quad, params, fmt, base}` → PNG/JPEG (stateless) |
 | `GET /api/v1/s/{sid}/export-cleaned` | скачать текущий `cleaned.png` |
 | `GET /api/v1/s/{sid}/history` | состояние истории очистки |
 | `POST /api/v1/s/{sid}/undo-clean`, `/redo-clean` | отменить/повторить шаг очистки |
+| `POST /api/v1/s/{sid}/pin` | закрепить сессию (не удаляется по TTL черновиков) |
+| `DELETE /api/v1/s/{sid}` | удалить сессию |
+| `GET /api/v1/system/storage`, `POST /system/cleanup` | занятое место/квота и ручная очистка |
 | `GET /files/{sid}/{name}` | только whitelist: `source.png`, `cleaned.png`, `replacement.png`, `preview.jpg`, `mask.png` |
 
 ## Переменные окружения
@@ -138,7 +154,11 @@ ESLint, сборка Docker-образа со smoke-проверкой `/healthz
 
 | Переменная | По умолчанию | Смысл |
 |---|---|---|
-| `STUDIO_TEMP` | `./temp` | корень сессий (в контейнере `/app/temp`) |
+| `STUDIO_TEMP` | `./temp` | корень сессий и SQLite (в контейнере `/app/temp`) |
+| `STUDIO_DB` | пусто → `$STUDIO_TEMP/studio.db` | путь к SQLite с сессиями и задачами |
+| `STUDIO_TTL_DRAFTS_DAYS` | `7` | TTL черновиков, дни (0 — отключить) |
+| `STUDIO_TTL_PINNED_DAYS` | `30` | TTL закреплённых сессий, дни |
+| `STUDIO_MAX_GB` | `10` | квота каталога сессий, ГБ (0 — без квоты) |
 | `STUDIO_MAX_UPLOAD_MB` | `40` | лимит файла загрузки, МБ (1…512) |
 | `STUDIO_MAX_PIXELS` | `60000000` | лимит пикселей исходника/замены до декодирования |
 | `STUDIO_MAX_SIDE` | `4096` | максимальная сторона после нормализации |
@@ -165,7 +185,7 @@ ESLint, сборка Docker-образа со smoke-проверкой `/healthz
 - **Сериализация внутри сессии:** изменяющие операции одной сессии выполняются под её `RLock`; разные сессии работают параллельно. `inpaint-prompt` не блокирует event loop.
 - **Ограничение общих ресурсов:** глобальные семафоры `STUDIO_COMPOSE_CONCURRENCY`, `STUDIO_INPAINT_CONCURRENCY`, `STUDIO_COMFY_CONCURRENCY`; внутри ComfyUI-клиента — отдельный `asyncio.Semaphore` и уникальные имена входов/выходов на каждую генерацию.
 - **Клиент:** `epoch` и `AbortController` отменяют устаревшие ответы; UI не смешивает состояния сессий.
-- **Дальше (этап 2):** реальные пользователи/владельцы, проверка прав на каждую сессию, квоты и TTL диска, очередь задач с прогрессом/отменой, персистентность в SQLite. Подробный план — в `docs/IMPLEMENTATION_PLAN.md` и `docs/ARCHITECTURE.md`.
+- **Дальше (этап 3):** защитные маски, маска в нативном разрешении, провайдеры инпейнтинга, ComfyUI-адаптер v2. Реальная аутентификация вместо `X-Owner` и защищённый периметр — этап 5. Подробный план — в `docs/IMPLEMENTATION_PLAN.md` и `docs/ARCHITECTURE.md`.
 
 ## Примечания
 

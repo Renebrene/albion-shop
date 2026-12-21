@@ -13,20 +13,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
@@ -35,7 +38,17 @@ from starlette.concurrency import run_in_threadpool
 from . import history, pipeline
 from .comfy import ComfyUI
 from .config import Settings
+from .jobs import JobContext, JobService
+from .logging_setup import (
+    configure_logging,
+    job_id_var,
+    owner_var,
+    request_id_var,
+    sid_var,
+)
+from .maintenance import StorageManager
 from .sessions import Session, SessionStore
+from .storage import Storage
 
 log = logging.getLogger("server")
 
@@ -44,6 +57,8 @@ WEB_DIR = ROOT / "web"
 ALLOWED_FILES = frozenset(
     {"source.png", "cleaned.png", "replacement.png", "preview.jpg", "mask.png"}
 )
+OWNER_RE = re.compile(r"^[0-9A-Za-z_.@-]{1,80}$")
+JOB_TERMINAL = ("done", "error", "cancelled")
 
 
 # --------------------------------------------------------------------------- #
@@ -96,13 +111,21 @@ class ExportBody(ComposeBody):
     base: Literal["current", "source", "cleaned"] = "current"
 
 
+class PinBody(BaseModel):
+    pinned: bool = True
+
+
 @dataclass
 class AppServices:
     settings: Settings
     store: SessionStore
+    storage: Storage
+    maint: StorageManager
+    jobs: JobService
     comfy: ComfyUI
     compose_sem: threading.BoundedSemaphore
     inpaint_sem: threading.BoundedSemaphore
+    comfy_ready: bool | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -145,6 +168,47 @@ def _base_file(s: Session, base: str) -> Path:
     return cleaned if cleaned.is_file() else s.dir / "source.png"
 
 
+def resolve_owner(request: Request, settings: Settings) -> str:
+    """Владелец запроса до появления аутентификации (этап 5).
+
+    Заголовок `X-Owner` (или `?owner=`, нужен EventSource) разделяет клиентов
+    в локальном режиме; это не граница безопасности, а основа для будущей
+    аутентификации. Некорректное значение игнорируется.
+    """
+    raw = request.headers.get("x-owner") or request.query_params.get("owner")
+    if raw and OWNER_RE.match(raw):
+        return raw
+    return settings.STUDIO_DEFAULT_OWNER
+
+
+def _file_url(s: Session, name: str) -> str | None:
+    if not (s.dir / name).is_file():
+        return None
+    return f"/files/{s.sid}/" + _bust(name)
+
+
+def _session_state(s: Session, hist: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "sid": s.sid,
+        "owner": s.owner,
+        "created_at": s.created_at,
+        "updated_at": s.updated_at,
+        "pinned": s.pinned,
+        "quad": s.quad,
+        "params": s.params,
+        "files": {
+            name: _file_url(s, name)
+            for name in ("source.png", "replacement.png", "cleaned.png", "preview.jpg", "mask.png")
+        },
+        "history": hist,
+    }
+
+
+def _progress(ctx: JobContext | None, percent: float, stage: str) -> None:
+    if ctx is not None:
+        ctx.progress(percent, stage)
+
+
 def _read_upload(file: UploadFile, settings: Settings) -> bytes:
     """Потоковое чтение загрузки с жёстким лимитом (без чтения всего файла в память)."""
     limit = settings.max_upload_bytes
@@ -167,13 +231,24 @@ def _read_upload(file: UploadFile, settings: Settings) -> bytes:
 def build_router(svc: AppServices) -> APIRouter:
     settings = svc.settings
     store = svc.store
+    storage = svc.storage
     router = APIRouter()
+
+    def owner_of(request: Request) -> str:
+        return resolve_owner(request, settings)
+
+    def job_or_404(job_id: str, owner: str) -> dict[str, Any]:
+        job = storage.get_job(job_id)
+        if job is None or job["owner_id"] != owner:
+            raise HTTPException(404, "Задача не найдена")
+        return job
 
     @router.get("/caps")
     async def api_caps(force: int = 0) -> dict[str, Any]:
         lama = await run_in_threadpool(pipeline.lama_status)
         cuda = await run_in_threadpool(pipeline.cuda_ready)
         comfy_ok = await svc.comfy.alive(force=bool(force))
+        svc.comfy_ready = comfy_ok
         model = None
         if comfy_ok:
             try:
@@ -191,9 +266,10 @@ def build_router(svc: AppServices) -> APIRouter:
         }
 
     @router.post("/s")
-    def api_create(file: UploadFile = File(...)) -> dict[str, Any]:
+    def api_create(file: UploadFile = File(...), owner: str = Depends(owner_of)) -> dict[str, Any]:
         raw = _read_upload(file, settings)
-        s = store.create()
+        svc.maint.ensure_capacity()
+        s = store.create(owner)
         try:
             w, h = pipeline.save_upload(
                 raw,
@@ -209,6 +285,7 @@ def build_router(svc: AppServices) -> APIRouter:
             log.exception("Не удалось сохранить исходное изображение")
             raise HTTPException(422, "Это не изображение или формат не поддерживается") from exc
         s.params = dict(pipeline.DEFAULT_PARAMS)
+        store.save_state(s)
         return {
             "sid": s.sid,
             "width": w,
@@ -218,8 +295,10 @@ def build_router(svc: AppServices) -> APIRouter:
         }
 
     @router.post("/s/{sid}/repl")
-    def api_repl(sid: str, file: UploadFile = File(...)) -> dict[str, Any]:
-        s = store.get(sid)
+    def api_repl(
+        sid: str, file: UploadFile = File(...), owner: str = Depends(owner_of)
+    ) -> dict[str, Any]:
+        s = store.get(sid, owner)
         raw = _read_upload(file, settings)
         with s.lock:
             try:
@@ -231,38 +310,47 @@ def build_router(svc: AppServices) -> APIRouter:
                 )
             except pipeline.ImageValidationError as exc:
                 raise HTTPException(422, str(exc)) from exc
+            store.touch(s)
         return {"width": w, "height": h, "url": f"/files/{sid}/" + _bust("replacement.png")}
 
-    @router.post("/s/{sid}/inpaint")
-    def api_inpaint(sid: str, body: InpaintBody) -> dict[str, Any]:
-        s = store.get(sid)
+    def run_inpaint(s: Session, body: InpaintBody, ctx: JobContext | None = None) -> dict[str, Any]:
+        _progress(ctx, 10, "чтение изображения")
         with s.lock:
             base = pipeline.imread(s.base_path())
             mask = pipeline.decode_mask(body.mask, base.shape)
             mask = pipeline.dilate_mask(mask, body.dilate)
             if not mask.any():
                 raise HTTPException(422, "Маска пуста — закрасьте то, что нужно убрать")
+            _progress(ctx, 30, f"удаление объектов ({body.engine})")
             t0 = time.perf_counter()
             with svc.inpaint_sem:
                 out, used, note = pipeline.inpaint(
                     base, mask, body.engine, lama_side=settings.STUDIO_LAMA_SIDE
                 )
             ms = int((time.perf_counter() - t0) * 1000)
+            if ctx is not None and ctx.cancelled():
+                raise RuntimeError("Задача отменена")
+            _progress(ctx, 90, "сохранение результата")
             pipeline.imwrite(s.dir / "mask.png", mask)
             summary = history.apply_image(
                 s, out, engine=used, note=note, ms=ms, limit=settings.STUDIO_HISTORY_LIMIT
             )
+            store.touch(s)
         return {
-            "url": f"/files/{sid}/" + _bust("cleaned.png"),
+            "url": f"/files/{s.sid}/" + _bust("cleaned.png"),
             "ms": ms,
             "engine": used,
             "note": note,
             **summary,
         }
 
-    @router.post("/s/{sid}/inpaint-prompt")
-    async def api_inpaint_prompt(sid: str, body: PromptBody) -> dict[str, Any]:
-        s = store.get(sid)
+    @router.post("/s/{sid}/inpaint")
+    def api_inpaint(sid: str, body: InpaintBody, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        return run_inpaint(store.get(sid, owner), body)
+
+    async def run_prompt(
+        s: Session, body: PromptBody, ctx: JobContext | None = None
+    ) -> dict[str, Any]:
         if not await svc.comfy.alive():
             raise HTTPException(
                 503,
@@ -271,6 +359,7 @@ def build_router(svc: AppServices) -> APIRouter:
             )
         await _acquire_async(s.lock)
         try:
+            _progress(ctx, 10, "подготовка")
 
             def prepare() -> tuple[bytes, bytes | None, np.ndarray | None]:
                 bp = s.base_path()
@@ -291,6 +380,7 @@ def build_router(svc: AppServices) -> APIRouter:
 
             base_png, mask_png, mask_arr = await run_in_threadpool(prepare)
             t0 = time.perf_counter()
+            _progress(ctx, 30, "генерация ComfyUI")
             try:
                 result = await svc.comfy.generate(
                     base_png,
@@ -308,6 +398,9 @@ def build_router(svc: AppServices) -> APIRouter:
             except Exception as exc:
                 raise HTTPException(502, f"ComfyUI: {exc}") from exc
             ms = int((time.perf_counter() - t0) * 1000)
+            if ctx is not None and ctx.cancelled():
+                raise RuntimeError("Задача отменена")
+            _progress(ctx, 85, "постобработка")
 
             def commit() -> tuple[int, int, dict[str, Any]]:
                 try:
@@ -325,11 +418,12 @@ def build_router(svc: AppServices) -> APIRouter:
                 summary = history.apply_image(
                     s, img, engine="comfyui", note=None, ms=ms, limit=settings.STUDIO_HISTORY_LIMIT
                 )
+                store.touch(s)
                 return int(img.shape[1]), int(img.shape[0]), summary
 
             w, h, summary = await run_in_threadpool(commit)
             return {
-                "url": f"/files/{sid}/" + _bust("cleaned.png"),
+                "url": f"/files/{s.sid}/" + _bust("cleaned.png"),
                 "ms": ms,
                 "width": w,
                 "height": h,
@@ -340,9 +434,15 @@ def build_router(svc: AppServices) -> APIRouter:
         finally:
             s.lock.release()
 
+    @router.post("/s/{sid}/inpaint-prompt")
+    async def api_inpaint_prompt(
+        sid: str, body: PromptBody, owner: str = Depends(owner_of)
+    ) -> dict[str, Any]:
+        return await run_prompt(store.get(sid, owner), body)
+
     @router.post("/s/{sid}/compose")
-    def api_compose(sid: str, body: ComposeBody) -> dict[str, Any]:
-        s = store.get(sid)
+    def api_compose(sid: str, body: ComposeBody, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
         params = body.params.model_dump()
         with s.lock:
             rp = s.dir / "replacement.png"
@@ -350,8 +450,6 @@ def build_router(svc: AppServices) -> APIRouter:
                 raise HTTPException(409, "Сначала загрузите фото для замены")
             base = pipeline.imread(s.base_path())
             repl = pipeline.imread(rp)
-            s.quad = body.quad
-            s.params = params
             t0 = time.perf_counter()
             with svc.compose_sem:
                 try:
@@ -361,14 +459,17 @@ def build_router(svc: AppServices) -> APIRouter:
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
             pipeline.imwrite(s.dir / "preview.jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            s.quad = body.quad
+            s.params = params
+            store.save_state(s)
         return {
             "url": f"/files/{sid}/" + _bust("preview.jpg"),
             "ms": int((time.perf_counter() - t0) * 1000),
         }
 
     @router.post("/s/{sid}/export")
-    def api_export(sid: str, body: ExportBody) -> FileResponse:
-        s = store.get(sid)
+    def api_export(sid: str, body: ExportBody, owner: str = Depends(owner_of)) -> FileResponse:
+        s = store.get(sid, owner)
         params = body.params.model_dump()
         with s.lock:
             rp = s.dir / "replacement.png"
@@ -398,27 +499,28 @@ def build_router(svc: AppServices) -> APIRouter:
         )
 
     @router.get("/s/{sid}/export-cleaned")
-    def api_export_cleaned(sid: str) -> FileResponse:
-        s = store.get(sid)
+    def api_export_cleaned(sid: str, owner: str = Depends(owner_of)) -> FileResponse:
+        s = store.get(sid, owner)
         p = s.dir / "cleaned.png"
         if not p.is_file():
             raise HTTPException(409, "Очистка ещё не выполнялась")
         return FileResponse(p, filename=f"cleaned_{sid}.png", media_type="image/png")
 
     @router.get("/s/{sid}/history")
-    def api_history(sid: str) -> dict[str, Any]:
-        s = store.get(sid)
+    def api_history(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
         with s.lock:
             return history.public_state(s)
 
     @router.post("/s/{sid}/undo-clean")
-    def api_undo_clean(sid: str) -> dict[str, Any]:
-        s = store.get(sid)
+    def api_undo_clean(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
         with s.lock:
             try:
                 st = history.undo(s)
             except history.HistoryError as exc:
                 raise HTTPException(409, str(exc)) from exc
+            store.touch(s)
         cleaned = st["index"] > 0
         return {
             **st,
@@ -427,19 +529,135 @@ def build_router(svc: AppServices) -> APIRouter:
         }
 
     @router.post("/s/{sid}/redo-clean")
-    def api_redo_clean(sid: str) -> dict[str, Any]:
-        s = store.get(sid)
+    def api_redo_clean(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
         with s.lock:
             try:
                 st = history.redo(s)
             except history.HistoryError as exc:
                 raise HTTPException(409, str(exc)) from exc
+            store.touch(s)
         cleaned = st["index"] > 0
         return {
             **st,
             "cleaned": cleaned,
             "url": f"/files/{sid}/" + _bust("cleaned.png"),
         }
+
+    # ---------------------------------------------------------------- #
+    # Сессии: список, состояние, закрепление, удаление
+    # ---------------------------------------------------------------- #
+    @router.get("/sessions")
+    def api_sessions(owner: str = Depends(owner_of)) -> dict[str, Any]:
+        items = []
+        for s in store.list(owner):
+            with s.lock:
+                hist = history.public_state(s)
+            items.append(_session_state(s, hist))
+        return {"owner": owner, "sessions": items}
+
+    @router.get("/s/{sid}")
+    def api_session(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
+        with s.lock:
+            hist = history.public_state(s)
+        return _session_state(s, hist)
+
+    @router.post("/s/{sid}/pin")
+    def api_pin(sid: str, body: PinBody, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
+        store.set_pinned(s, body.pinned)
+        return {"sid": sid, "pinned": s.pinned}
+
+    @router.delete("/s/{sid}")
+    def api_delete_session(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        svc.maint.delete_session(sid, owner)
+        return {"deleted": sid}
+
+    # ---------------------------------------------------------------- #
+    # Задачи: постановка, статус, отмена, SSE
+    # ---------------------------------------------------------------- #
+    @router.post("/s/{sid}/jobs/inpaint", status_code=202)
+    async def api_job_inpaint(
+        sid: str, body: InpaintBody, owner: str = Depends(owner_of)
+    ) -> dict[str, Any]:
+        s = store.get(sid, owner)
+
+        def runner(ctx: JobContext) -> dict[str, Any]:
+            job_id_var.set(ctx.job_id)
+            sid_var.set(sid)
+            return run_inpaint(s, body, ctx)
+
+        return svc.jobs.submit(sid=sid, owner=owner, kind="inpaint", runner=runner)
+
+    @router.post("/s/{sid}/jobs/inpaint-prompt", status_code=202)
+    async def api_job_prompt(
+        sid: str, body: PromptBody, owner: str = Depends(owner_of)
+    ) -> dict[str, Any]:
+        s = store.get(sid, owner)
+
+        async def runner(ctx: JobContext) -> dict[str, Any]:
+            job_id_var.set(ctx.job_id)
+            sid_var.set(sid)
+            return await run_prompt(s, body, ctx)
+
+        return svc.jobs.submit(sid=sid, owner=owner, kind="prompt", runner=runner)
+
+    @router.get("/s/{sid}/jobs")
+    def api_session_jobs(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        store.get(sid, owner)
+        return {"jobs": storage.list_jobs(sid)}
+
+    @router.get("/jobs/{job_id}")
+    def api_job(job_id: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        return job_or_404(job_id, owner)
+
+    @router.post("/jobs/{job_id}/cancel")
+    def api_job_cancel(job_id: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        job_or_404(job_id, owner)
+        job = svc.jobs.cancel(job_id)
+        assert job is not None
+        return job
+
+    @router.get("/jobs/{job_id}/events")
+    async def api_job_events(job_id: str, owner: str = Depends(owner_of)) -> StreamingResponse:
+        job_or_404(job_id, owner)
+
+        async def events() -> AsyncIterator[str]:
+            last: str | None = None
+            while True:
+                job = storage.get_job(job_id)
+                if job is None:
+                    break
+                payload = {
+                    k: job[k] for k in ("id", "status", "progress", "stage", "error", "result")
+                }
+                text = json.dumps(payload, ensure_ascii=False)
+                if text != last:
+                    yield f"event: status\ndata: {text}\n\n"
+                    last = text
+                if job["status"] in JOB_TERMINAL:
+                    break
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"}
+        )
+
+    # ---------------------------------------------------------------- #
+    # Система: хранилище, очистка
+    # ---------------------------------------------------------------- #
+    @router.get("/system/storage")
+    def api_storage(owner: str = Depends(owner_of)) -> dict[str, Any]:
+        usage = svc.maint.usage()
+        usage["owner"] = owner
+        return usage
+
+    @router.post("/system/cleanup")
+    def api_cleanup(owner: str = Depends(owner_of)) -> dict[str, Any]:
+        result = svc.maint.cleanup()
+        result["owner"] = owner
+        return result
 
     return router
 
@@ -448,9 +666,12 @@ def build_files_router(svc: AppServices) -> APIRouter:
     store = svc.store
     router = APIRouter()
 
+    def owner_of(request: Request) -> str:
+        return resolve_owner(request, svc.settings)
+
     @router.get("/files/{sid}/{name}")
-    def api_files(sid: str, name: str) -> FileResponse:
-        s = store.get(sid)
+    def api_files(sid: str, name: str, owner: str = Depends(owner_of)) -> FileResponse:
+        s = store.get(sid, owner)
         if name not in ALLOWED_FILES:
             raise HTTPException(404, "Нет такого файла")
         p = s.dir / name
@@ -467,10 +688,15 @@ def build_files_router(svc: AppServices) -> APIRouter:
 # --------------------------------------------------------------------------- #
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
-    log.setLevel(settings.STUDIO_LOG_LEVEL.upper())
+    configure_logging(settings.STUDIO_LOG_LEVEL)
 
     settings.STUDIO_TEMP.mkdir(parents=True, exist_ok=True)
-    store = SessionStore(settings.STUDIO_TEMP, default_owner=settings.STUDIO_DEFAULT_OWNER)
+    storage = Storage(settings.db_path)
+    store = SessionStore(
+        settings.STUDIO_TEMP, default_owner=settings.STUDIO_DEFAULT_OWNER, storage=storage
+    )
+    maint = StorageManager(settings=settings, store=store)
+    jobs = JobService(storage, settings)
     comfy = ComfyUI(
         url=settings.COMFYUI_URL,
         checkpoint=settings.COMFYUI_CHECKPOINT,
@@ -481,21 +707,51 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     svc = AppServices(
         settings=settings,
         store=store,
+        storage=storage,
+        maint=maint,
+        jobs=jobs,
         comfy=comfy,
         compose_sem=threading.BoundedSemaphore(settings.STUDIO_COMPOSE_CONCURRENCY),
         inpaint_sem=threading.BoundedSemaphore(settings.STUDIO_INPAINT_CONCURRENCY),
     )
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        jobs.start()
+        stop = asyncio.Event()
+
+        async def maintenance_loop() -> None:
+            while not stop.is_set():
+                try:
+                    await run_in_threadpool(maint.cleanup)
+                except Exception:
+                    log.exception("Очистка хранилища не удалась")
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=3600)
+                except TimeoutError:
+                    continue
+
+        task = asyncio.create_task(maintenance_loop())
+        try:
+            yield
+        finally:
+            stop.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await jobs.stop()
+            storage.close()
+
     app = FastAPI(
         title="Щит·Студия",
         docs_url="/docs" if settings.STUDIO_ENABLE_DOCS else None,
         redoc_url=None,
+        lifespan=lifespan,
     )
     app.state.services = svc
 
     router = build_router(svc)
     app.include_router(router, prefix="/api/v1")
-    # Временные алиасы для клиентов v0.1 (убираются в этапе 2 после перехода на /api/v1).
+    # Временные алиасы для клиентов v0.1 (убираются после перехода на /api/v1).
     app.include_router(router, prefix="/api")
     app.include_router(build_files_router(svc))
 
@@ -507,6 +763,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/healthz")
     async def healthz() -> dict[str, bool]:
         return {"ok": True}
+
+    @app.get("/readyz")
+    async def readyz() -> JSONResponse:
+        db_ok = await run_in_threadpool(storage.ping)
+        disk_ok = True
+        try:
+            probe = settings.STUDIO_TEMP / f".ready-{uuid.uuid4().hex}"
+            probe.write_bytes(b"ok")
+            probe.unlink()
+        except OSError:
+            disk_ok = False
+        ready = db_ok and disk_ok
+        return JSONResponse(
+            status_code=200 if ready else 503,
+            content={"ready": ready, "db": db_ok, "storage": disk_ok, "comfyui": svc.comfy_ready},
+        )
 
     @app.middleware("http")
     async def body_limit_middleware(
@@ -536,6 +808,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                     return JSONResponse(status_code=413, content={"detail": detail})
         return await call_next(request)
+
+    @app.middleware("http")
+    async def observability_middleware(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+        owner = resolve_owner(request, settings)
+        request_id_var.set(rid)
+        owner_var.set(owner)
+        t0 = time.perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            response.headers["X-Request-ID"] = rid
+            return response
+        finally:
+            ms = (time.perf_counter() - t0) * 1000.0
+            log.info(
+                "request",
+                extra={
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": status,
+                    "ms": round(ms, 1),
+                },
+            )
+            request_id_var.set(None)
+            owner_var.set(None)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(

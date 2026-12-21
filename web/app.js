@@ -31,6 +31,7 @@ const els = {};
  'replDrop','replThumb','replEmpty','btnReplPick','btnQuadReset',
  'gateHint','replGate','rngColor','valColor','rngLight','valLight','rngGrain','valGrain','rngBlur','valBlur',
  'rngFeather','valFeather','rngOpacity','valOpacity','fmtSel','btnExport2','btnCleanDl','tempNote',
+ 'btnJobCancel',
  'toasts','confirmBox','confirmTitle','confirmText','confirmOk','confirmCancel','fileSource','fileRepl']
  .forEach(id => els[id] = $(id));
 
@@ -48,6 +49,13 @@ const loadImg = url => new Promise((res, rej) => {
   i.src = url;
 });
 const inflight = new Set();
+const LS_SID = 'studio.sid';
+function rememberSession(sid) {
+  try {
+    if (sid) localStorage.setItem(LS_SID, sid);
+    else localStorage.removeItem(LS_SID);
+  } catch { /* приватный режим / отключённое хранилище */ }
+}
 async function api(path, body, method = 'POST', opts = {}) {
   const ctrl = new AbortController();
   if (opts.signal) {
@@ -364,6 +372,42 @@ function setBusy(on, label) {
   updateGates(); updateCursor(); requestUi();
 }
 
+/* ═══ фоновые задачи: прогресс и отмена ═══ */
+let jobCancelId = null;
+async function pollJob(id, epoch, sid) {
+  for (;;) {
+    if (epoch !== S.epoch || sid !== S.sid) return null;
+    const j = await api(`/api/v1/jobs/${id}`, null, 'GET');
+    if (epoch !== S.epoch || sid !== S.sid) return null;
+    if (j.status === 'done') return j.result;
+    if (j.status === 'error') throw new Error(j.error || 'Задача завершилась ошибкой');
+    if (j.status === 'cancelled') throw new Error('Задача отменена');
+    if (j.stage) els.busyLabel.textContent = j.stage + (j.progress ? ` · ${Math.round(j.progress)}%` : '');
+    await new Promise(r => setTimeout(r, 400));
+  }
+}
+async function runJob(path, body, label) {
+  const epoch = S.epoch, sid = S.sid;
+  cancelCompose();
+  setBusy(true, label);
+  try {
+    const job = await api(path, body);
+    jobCancelId = job.id;
+    els.btnJobCancel.hidden = false;
+    return await pollJob(job.id, epoch, sid);
+  } finally {
+    jobCancelId = null;
+    els.btnJobCancel.hidden = true;
+    if (epoch === S.epoch) setBusy(false);
+  }
+}
+els.btnJobCancel.addEventListener('click', wrap(async () => {
+  if (!jobCancelId) return;
+  els.btnJobCancel.disabled = true;
+  try { await api(`/api/v1/jobs/${jobCancelId}/cancel`); }
+  finally { els.btnJobCancel.disabled = false; }
+}));
+
 /* ═══ загрузка файлов ═══ */
 const FILE_MIME = /^image\/(jpeg|png|webp)$/i;
 const FILE_EXT = /\.(jpe?g|png|webp)$/i;
@@ -388,6 +432,7 @@ const uploadSource = wrap(async f => {
   if (seq !== uploadSeq) return;
   resetState(false);
   S.sid = j.sid; S.dir = j.dir; S.srcW = j.width; S.srcH = j.height;
+  rememberSession(S.sid);
   IMG.source = await loadImg(j.url);
   els.dropzone.style.display = 'none';
   els.chipSession.hidden = false; els.chipSession.textContent = j.dir;
@@ -481,42 +526,41 @@ const runMask = wrap(async () => {
   if (!S.strokes.length || S.busy) return;
   const engine = els.engineSel.value;
   const epoch = S.epoch, sid = S.sid;
-  cancelCompose();
-  setBusy(true, engine === 'lama' ? 'Удаляю объекты · LaMa…' : 'Удаляю объекты · OpenCV…');
-  try {
-    const j = await api(`/api/v1/s/${sid}/inpaint`, { mask: maskDataURL(), engine, dilate: S.dilate });
-    if (epoch !== S.epoch || sid !== S.sid) return;
-    IMG.cleaned = await loadImg(j.url);
-    if (epoch !== S.epoch || sid !== S.sid) return;
-    S.cleaned = true; S.strokes = []; S.redoStrokes = []; replayStrokes();
-    applyHistory(j);
-    setSlot('cleaned', j.url); setView('cleaned');
-    toast('success', `Готово за ${(j.ms / 1000).toFixed(1)} с · ${j.engine === 'lama' ? 'LaMa' : 'OpenCV'}`);
-    if (j.note) toast('warn', j.note);
-    if (S.hasRepl) scheduleCompose();
-  } finally { if (epoch === S.epoch) setBusy(false); }
+  const j = await runJob(
+    `/api/v1/s/${sid}/jobs/inpaint`,
+    { mask: maskDataURL(), engine, dilate: S.dilate },
+    engine === 'lama' ? 'Удаляю объекты · LaMa…' : 'Удаляю объекты · OpenCV…',
+  );
+  if (!j || epoch !== S.epoch || sid !== S.sid) return;
+  IMG.cleaned = await loadImg(j.url);
+  if (epoch !== S.epoch || sid !== S.sid) return;
+  S.cleaned = true; S.strokes = []; S.redoStrokes = []; replayStrokes();
+  applyHistory(j);
+  setSlot('cleaned', j.url); setView('cleaned');
+  toast('success', `Готово за ${(j.ms / 1000).toFixed(1)} с · ${j.engine === 'lama' ? 'LaMa' : 'OpenCV'}`);
+  if (j.note) toast('warn', j.note);
+  if (S.hasRepl) scheduleCompose();
 });
 const runPrompt = wrap(async () => {
   if (S.busy) return;
   const epoch = S.epoch, sid = S.sid;
-  cancelCompose();
-  setBusy(true, 'Генерирую в ComfyUI… это может занять пару минут');
-  try {
-    const body = {
-      prompt: els.promptText.value.trim(), steps: S.steps,
-      denoise: +els.rngDenoise.value / 100, seed: +els.seedInput.value || 0,
-      dilate: S.dilate, mask: S.strokes.length ? maskDataURL() : null,
-    };
-    const j = await api(`/api/v1/s/${sid}/inpaint-prompt`, body);
-    if (epoch !== S.epoch || sid !== S.sid) return;
-    IMG.cleaned = await loadImg(j.url);
-    if (epoch !== S.epoch || sid !== S.sid) return;
-    S.cleaned = true; S.strokes = []; S.redoStrokes = []; replayStrokes();
-    applyHistory(j);
-    setSlot('cleaned', j.url); setView('cleaned');
-    toast('success', `ComfyUI готово за ${(j.ms / 1000).toFixed(0)} с`);
-    if (S.hasRepl) scheduleCompose();
-  } finally { if (epoch === S.epoch) setBusy(false); }
+  const body = {
+    prompt: els.promptText.value.trim(), steps: S.steps,
+    denoise: +els.rngDenoise.value / 100, seed: +els.seedInput.value || 0,
+    dilate: S.dilate, mask: S.strokes.length ? maskDataURL() : null,
+  };
+  const j = await runJob(
+    `/api/v1/s/${sid}/jobs/inpaint-prompt`, body,
+    'Генерирую в ComfyUI… это может занять пару минут',
+  );
+  if (!j || epoch !== S.epoch || sid !== S.sid) return;
+  IMG.cleaned = await loadImg(j.url);
+  if (epoch !== S.epoch || sid !== S.sid) return;
+  S.cleaned = true; S.strokes = []; S.redoStrokes = []; replayStrokes();
+  applyHistory(j);
+  setSlot('cleaned', j.url); setView('cleaned');
+  toast('success', `ComfyUI готово за ${(j.ms / 1000).toFixed(0)} с`);
+  if (S.hasRepl) scheduleCompose();
 });
 const cleanStep = wrap(async kind => {
   if (!S.sid || S.busy) return;
@@ -788,9 +832,15 @@ window.addEventListener('keydown', e => {
 
 /* ═══ новая сессия ═══ */
 function resetState(full) {
+  if (jobCancelId) {
+    fetch(`/api/v1/jobs/${jobCancelId}/cancel`, { method: 'POST' }).catch(() => {});
+    jobCancelId = null;
+  }
+  els.btnJobCancel.hidden = true;
   S.epoch++;
   abortInflight();
   cancelCompose();
+  setBusy(false);
   exportBusy = false;
   S.sid = S.dir = null; S.srcW = S.srcH = S.replW = S.replH = 0;
   S.strokes = []; S.redoStrokes = []; S.quad = null;
@@ -805,6 +855,7 @@ function resetState(full) {
   els.tempNote.textContent = 'Сессии сохраняются в temp/<дата-время>';
   els.btnCompare.classList.remove('active');
   if (full) {
+    rememberSession(null);
     S.params = { color: 70, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100 };
     [['rngColor', 70], ['rngLight', 55], ['rngGrain', 30], ['rngBlur', .6], ['rngFeather', 6], ['rngOpacity', 100]]
       .forEach(([id, v]) => { els[id].value = v; els[id].dispatchEvent(new Event('input')); });
@@ -849,6 +900,57 @@ const applyCaps = wrap(async (force) => {
 });
 [els.chipLama, els.chipCuda, els.chipComfy].forEach(c => c.addEventListener('click', () => applyCaps(true)));
 
+/* ═══ восстановление последней сессии ═══ */
+function syncParamInputs() {
+  [['rngColor', 'color'], ['rngLight', 'light'], ['rngGrain', 'grain'], ['rngBlur', 'blur'],
+   ['rngFeather', 'feather'], ['rngOpacity', 'opacity']]
+    .forEach(([id, key]) => {
+      const v = S.params[key];
+      if (Number.isFinite(v)) { els[id].value = v; els[id].dispatchEvent(new Event('input')); }
+    });
+}
+const restoreSession = wrap(async () => {
+  let sid = null;
+  try { sid = localStorage.getItem(LS_SID); } catch { /* нет хранилища */ }
+  if (!sid || S.sid) return;
+  let st;
+  try { st = await api(`/api/v1/s/${sid}`, null, 'GET'); }
+  catch { rememberSession(null); return; }
+  if (S.sid) return;
+  const files = st.files || {};
+  if (!files['source.png']) { rememberSession(null); return; }
+  resetState(false);
+  S.sid = sid; S.dir = sid;
+  IMG.source = await loadImg(files['source.png']);
+  S.srcW = IMG.source.naturalWidth; S.srcH = IMG.source.naturalHeight;
+  els.dropzone.style.display = 'none';
+  els.chipSession.hidden = false; els.chipSession.textContent = sid;
+  els.srcInfo.textContent = `${S.srcW}×${S.srcH}`;
+  els.tempNote.textContent = 'temp/' + sid;
+  setSlot('source', files['source.png']);
+  if (files['replacement.png']) {
+    IMG.replacement = await loadImg(files['replacement.png']);
+    S.replW = IMG.replacement.naturalWidth; S.replH = IMG.replacement.naturalHeight;
+    S.hasRepl = true;
+    els.replThumb.src = files['replacement.png']; els.replThumb.hidden = false; els.replEmpty.style.display = 'none';
+    setSlot('replacement', files['replacement.png']);
+  }
+  if (files['cleaned.png']) {
+    IMG.cleaned = await loadImg(files['cleaned.png']); S.cleaned = true; setSlot('cleaned', files['cleaned.png']);
+  }
+  if (files['preview.jpg']) {
+    IMG.result = await loadImg(files['preview.jpg']); S.hasResult = true; setSlot('result', files['preview.jpg']);
+  }
+  if (st.quad) S.quad = st.quad;
+  if (st.params) { Object.assign(S.params, st.params); syncParamInputs(); }
+  if (st.history) applyHistory(st.history);
+  if (S.hasRepl) { if (!S.quad) initQuad(); setMode('shield'); }
+  sizeCanvases();
+  setView(files['cleaned.png'] ? 'cleaned' : 'source');
+  toast('info', 'Сессия восстановлена: ' + sid);
+  if (S.hasRepl && S.quad) scheduleCompose();
+});
+
 /* ═══ старт ═══ */
 new ResizeObserver(() => sizeCanvases()).observe(els.viewport);
 window.addEventListener('resize', sizeCanvases);
@@ -857,4 +959,5 @@ sizeCanvases();
 setMode('mask');
 updateGates();
 applyCaps(false).catch(() => toast('warn', 'Сервер не отвечает — обновите страницу'));
+restoreSession();
 })();

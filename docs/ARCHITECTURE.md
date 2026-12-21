@@ -1,26 +1,29 @@
 # Архитектура проекта «Фотомонтаж» (`albion-shop`)
 
 > Документ состоит из двух частей. **Раздел 0** описывает актуальную архитектуру
-> после этапов 0–1 (M1 «Надёжный MVP»): модули, API v1, многоклиентность и
+> после этапов 0–2 (M2 «Работа не теряется»): модули, API v1, многоклиентность и
 > конкурентность, фронтенд, деплой и метрики. **Разделы 1–12** — сохранённый
 > разбор базовой версии **v0.1** («Щит·Студия») из экспорта чата
 > `chat-export-1797806713754.json`; они оставлены как исторический контекст и
 > ссылочная база для находок `F-xx` из [`docs/REVIEW.md`](REVIEW.md).
 
-## 0. Актуальная архитектура M1 (после этапов 0–1)
+## 0. Актуальная архитектура M2 (после этапов 0–2)
 
 ### 0.1. Компоненты и карта модулей
 
 | Файл | Роль |
 |---|---|
 | `server/config.py` | `Settings` (pydantic-settings): все лимиты и параметры из окружения/`.env` — загрузки, пиксели, сторона кадра/preview, история, LaMa, JSON, семафоры, `STUDIO_DEFAULT_OWNER`, ComfyUI, docs, лог. Свойства `max_upload_bytes`, `max_json_bytes`. Экземпляр настроек создаётся в `create_app`, глобальных констант времени импорта нет |
-| `server/sessions.py` | `Session(sid, owner, dir, quad, params, lock=RLock)` + `base_path()` (очищенный кадр, иначе исходник); `SessionStore`: `create()` (уникальный каталог `temp/<время>_<8hex>`), `get()` (regex `sid` + реестр → 404), `discard()` (удаление каталога при неудачной загрузке), `all()`, `__len__()` |
+| `server/sessions.py` | `Session(sid, owner, dir, quad, params, pinned, lock=RLock)` + `base_path()` (очищенный кадр, иначе исходник); `SessionStore`: восстановление сессий из SQLite и каталогов при старте (усыновление каталогов v0.1), `create(owner)`, `get(sid, owner)` (regex `sid` + проверка владельца → 404), `discard()`, `delete()`, `list(owner)`, `touch()`, `save_state()`, `set_pinned()` |
+| `server/storage.py` | SQLite-хранилище метаданных: `sessions` (owner, title, quad/params JSON, pinned, updated_at) и `jobs` (status, progress, stage, error, result). WAL, `PRAGMA user_version`, одно подключение под `RLock`, `mark_interrupted_jobs()` после рестарта |
+| `server/jobs.py` | Фоновые задачи: `JobService.submit/cancel/stop`, `JobContext` (прогресс + флаг отмены), семафоры по видам (`inpaint`, `prompt`), статусы `queued/running/done/error/cancelled`, кооперативная отмена |
+| `server/maintenance.py` | `StorageManager`: подсчёт занятого места, TTL черновиков/закреплённых, глобальная квота, очистка (не трогает занятые сессии с активными задачами) |
 | `server/history.py` | История очистки: `history.json` + `history/step_XXXX.png`, `cleaned.png` как текущий шаг. `apply_image` (новый шаг, отбрасывание redo-ветки, trim по лимиту, синхронизация `cleaned.png`), `undo`, `redo`, `public_state`, `summary`, `load` (санитизация путей/битого JSON). `HistoryError` → 409 |
 | `server/pipeline.py` | Чистые функции обработки: `save_upload`/`load_image_bgr`/`_prepare_image` (allowlist JPEG/PNG/WebP, лимит пикселей до декодирования, EXIF-транспонирование, альфа на белом, `max_side`), `validate_quad` (4 точки, конечность, выпуклость, без самопересечений, clamp `[-1,2]`, площадь), `decode_mask`/`dilate_mask`, `imwrite`/`imread` (атомарная запись tmp → replace, создание каталога), `inpaint` (OpenCV TELEA / LaMa с fallback и `note`), `composite_by_mask` (вне маски пиксели базы не меняются), `compose`/`compose_preview`, `lama_status`/`cuda_ready` |
 | `server/comfy.py` | `ComfyUI`: `alive(force)` с кэшем 10 с, `pick_model()` (настройка/кэш/первый чекпойнт ComfyUI), `generate()` под `asyncio.Semaphore`, уникальные UUID-имена входов `shield_src_<token>.png`/`shield_mask_<token>.png` и префикс выхода `shield_studio_<token>`, `overwrite=false`, сборка workflow, опрос `/history/{pid}` с настраиваемым `POLL_INTERVAL`, таймаут, ошибки `RuntimeError`/`TimeoutError` |
-| `server/main.py` | `create_app(settings)` + `AppServices(settings, store, comfy, compose_sem, inpaint_sem)`; Pydantic-схемы (`ComposeBody`, `ExportBody`, `PromptBody`, `InpaintBody`); роутеры API (`/api/v1` и временный алиас `/api`), файловый whitelist `/files/{sid}/{name}`, JSON-404 для неизвестных `/api/...`, `/healthz`, middleware лимита `Content-Length`, обработчики 422/500, раздача `web/` |
+| `server/main.py` | `create_app(settings)` + `AppServices(settings, store, storage, maint, jobs, comfy, compose_sem, inpaint_sem)`; Pydantic-схемы (`ComposeBody`, `ExportBody`, `PromptBody`, `InpaintBody`, `PinBody`); роутеры API (`/api/v1` и временный алиас `/api`), файловый whitelist `/files/{sid}/{name}`, JSON-404 для неизвестных `/api/...`, `/healthz`, `/readyz`, middleware лимита `Content-Length` и request-id/JSON-лога, обработчики 422/500, раздача `web/`; `lifespan` запускает фоновую очистку и сервис задач |
 | `web/*` | SPA без сборщика: `index.html` (fonts.css, aria-label, кнопки Undo/Redo очистки), `style.css`, `app.js` (см. 0.6), self-hosted шрифты `web/fonts/` |
-| `tests/*` | `test_pipeline.py`, `test_history.py`, `test_comfy.py` (fake HTTP-сервер ComfyUI), `test_api_smoke.py` (сквозные сценарии и конкурентность), `conftest.py` |
+| `tests/*` | `test_pipeline.py`, `test_history.py`, `test_comfy.py` (fake HTTP-сервер ComfyUI), `test_api_smoke.py` (сквозные сценарии и конкурентность), `test_stage2.py` (рестарт, владельцы, задачи, TTL/квоты, `/readyz`), `conftest.py` |
 | `scripts/bench_compose.py` | Бенчмарк `pipeline.compose` 4096×2731: время full/preview и пик RSS (`resource.getrusage`) |
 | `pyproject.toml`, `Makefile`, `package.json`, `eslint.config.mjs` | ruff, mypy (+`pydantic.mypy`), pytest/coverage, ESLint 9 + `globals`; команды `install/run/test/lint/fmt/bench/up/down` |
 | `ci/github-actions-ci.yml` | CI-воркфлоу (перенести в `.github/workflows/ci.yml` после выдачи токену scope `workflow`): backend (ruff check/format, mypy, pytest --cov, bench), frontend (node --check, ESLint), docker build + smoke `/healthz` |
@@ -47,7 +50,7 @@ FastAPI (create_app)
    └─ ComfyUI (httpx async): /system_stats, /upload/image, /prompt, /history, /view
 ```
 
-Каталог сессии M1:
+Каталог сессии:
 
 ```
 temp/<sid>/
@@ -82,33 +85,49 @@ temp/<sid>/
 | `GET /api/v1/s/{sid}/history` | sync | `history.public_state` под `s.lock`: `{index,total,can_undo,can_redo,entries:[{id,engine,note,ms,created_at,active}]}` |
 | `POST /api/v1/s/{sid}/undo-clean`, `/redo-clean` | sync | `history.undo/redo` под `s.lock`; на дне/вершине → 409; возвращает `{index,total,can_undo,can_redo,cleaned,url}` (`url: null` при `index=0`, `cleaned=false`) |
 | `GET /files/{sid}/{name}` | sync | `name ∈ {source.png, cleaned.png, replacement.png, preview.jpg, mask.png}` и файл существует, иначе 404; `Cache-Control: no-store` |
+| `GET /api/v1/sessions` | sync | список сессий владельца (`X-Owner` / `STUDIO_DEFAULT_OWNER`): файлы, quad, params, история |
+| `GET /api/v1/s/{sid}` | sync | полное состояние одной сессии (для восстановления UI) |
+| `POST /api/v1/s/{sid}/pin` | sync | `{pinned: bool}` — закрепление сессии (TTL закреплённых) |
+| `DELETE /api/v1/s/{sid}` | sync | удалить сессию и её каталог; 409, если сессия занята операцией |
+| `POST /api/v1/s/{sid}/jobs/inpaint` | async | 202 `{id, status: queued, …}` — фоновая очистка по маске |
+| `POST /api/v1/s/{sid}/jobs/inpaint-prompt` | async | 202 — фоновая генерация ComfyUI |
+| `GET /api/v1/s/{sid}/jobs` | sync | последние задачи сессии |
+| `GET /api/v1/jobs/{job_id}` | sync | статус, прогресс, стадия, ошибка, результат |
+| `POST /api/v1/jobs/{job_id}/cancel` | sync | кооперативная отмена (из очереди — сразу) |
+| `GET /api/v1/jobs/{job_id}/events` | async | SSE: смена статуса до завершения задачи |
+| `GET /api/v1/system/storage` | sync | занятое место, квота, распределение по владельцам и сессиям |
+| `POST /api/v1/system/cleanup` | sync | TTL/квота-очистка по требованию |
+| `GET /readyz` | async | готовность: БД, запись на диск, последний известный статус ComfyUI |
 
 Старые пути v0.1 (`/api/s`, `/api/s/{sid}/...`) работают как временные алиасы, кроме
 `/files`; `clean-reset`/`clean-undo` удалены, неизвестные `/api/...` отвечают JSON-404.
 Коды ошибок: `413` — превышен размер файла/JSON (и по `Content-Length`, и при потоковом
 чтении); `422` — невалидный файл/JSON/маска/quad/params (единый `{"detail": "..."}`
-по-русски), а также пустая маска; `404` — неизвестная сессия/файл; `409` — нет
-replacement/очистки/шага истории; `502/503/504` — ошибки/недоступность/таймаут ComfyUI;
-`500` — только непредвиденные ошибки (JSON-ответ и лог).
+по-русски), а также пустая маска; `404` — неизвестная сессия/файл/задача (в том числе
+чужая сессия — владелец проверяется на всех `/s/{sid}/*` и `/files/*`); `409` — нет
+replacement/очистки/шага истории или сессия занята; `507` — исчерпана дисковая квота;
+`502/503/504` — ошибки/недоступность/таймаут ComfyUI; `500` — только непредвиденные ошибки
+(JSON-ответ и лог).
 
 ### 0.4. Многоклиентность и конкурентность
 
-| Механизм | Реализация в M1 | Что добавляет этап 2+ |
+| Механизм | Реализация в M2 | Что добавляет этап 3+ |
 |---|---|---|
-| Владение | `Session.owner` (`STUDIO_DEFAULT_OWNER="local"` при создании); в локальном режиме проверка прав не выполняется | Аутентификация, `owner_id` в SQLite, проверка владельца на каждом `/s/{sid}/*` и `/files/{sid}/*`, список только своих сессий, 403/404 для чужих |
-| Изоляция | отдельный каталог и файлы на сессию; `sid` = временная метка + 8 hex, проверяется `SID_RE` (1…80 символов `[0-9A-Za-z_-]`); whitelist имён; каталоги создаются с `mkdir(exist_ok=False)`; несостоявшаяся загрузка удаляет каталог | TTL и дисковые квоты (глобально/на владельца), фоновый сборщик, `GET /system/storage` |
-| Сериализация одной сессии | `Session.lock` (`threading.RLock`): `repl`, `inpaint`, `compose`, `export`, `history`, `undo/redo` — под ним; `inpaint-prompt` захватывает его неблокирующе для loop (`_acquire_async`) и держит до коммита; разные сессии не блокируют друг друга | JobService: операции становятся задачами с `job_id`, прогрессом и отменой; сериализация по сессии сохраняется |
-| Глобальные CPU/GPU-лимиты | `compose_sem` (`STUDIO_COMPOSE_CONCURRENCY`, по умолчанию 2), `inpaint_sem` (`STUDIO_INPAINT_CONCURRENCY`, 2), внутри `ComfyUI` — `asyncio.Semaphore` (`STUDIO_COMFY_CONCURRENCY`, 1); модель LaMa дополнительно под `_LAMA_LOCK`; блокирующая работа — в threadpool FastAPI/AnyIO | Единая очередь задач с приоритетами и таймаутами; провайдеры inpaint (этап 3) с теми же лимитами; метрики очереди (этап 5) |
-| Уникальность входов/выходов ComfyUI | UUID-имена загружаемых файлов и префикс `SaveImage` на каждую генерацию + `overwrite=false`; общий `client_id` экземпляра; результат забирается по `prompt_id` | Реестр воркфлоу и отмена через `/interrupt` (этап 3/2) |
-| Клиент | `S.epoch` инкрементируется при сбросе/новой сессии; все ответы сверяются с epoch и `sid`; `AbortController` отменяет in-flight `compose`/`inpaint`/`prompt` при новом действии/сбросе; compose коалесцируется (один активный + отложенный хвост); `history`/undo/redo под `busy` | `localStorage` с sid, восстановление активной задачи, индикация очереди, список недавних сессий |
-| Тесты | `test_concurrent_inpaints_same_session_are_serialized`, `test_concurrent_exports_different_sessions_isolated`, `test_inflight_request_does_not_touch_new_session`, изоляция сессий/истории | Изоляция владельцев, параллельные задачи, TTL/квоты, рестарт с SQLite |
+| Владение | `owner` хранится в SQLite и в `Session`; `X-Owner`/`STUDIO_DEFAULT_OWNER` определяют владельца запроса; `store.get(sid, owner)` возвращает 404 на чужую сессию, `GET /sessions` показывает только свои | Полноценная аутентификация вместо заголовка (этап 5), `owner_id` пользователя |
+| Изоляция | отдельный каталог и файлы на сессию; `sid` = временная метка + 8 hex, проверяется `SID_RE`; whitelist имён; каталоги создаются с `mkdir(exist_ok=False)`; несостоявшаяся загрузка удаляет каталог | TTL и дисковые квоты уже в M2 (`STUDIO_TTL_*`, `STUDIO_MAX_GB`), фоновый сборщик; этап 3 — защитные маски |
+| Сериализация одной сессии | `Session.lock` (`threading.RLock`) для всех изменяющих операций; фоновые задачи того же вида дополнительно ограничены семафорами | JobService уже в M2; этап 3 добавляет провайдеров inpaint с теми же лимитами |
+| Глобальные CPU/GPU-лимиты | `compose_sem`, `inpaint_sem`, `asyncio.Semaphore` в `JobService` (`inpaint`, `prompt`) и в `ComfyUI`; LaMa под `_LAMA_LOCK`; блокирующая работа — в threadpool | Очередь задач с приоритетами/таймаутами, провайдеры inpaint (этап 3), метрики очереди (этап 5) |
+| Уникальность входов/выходов ComfyUI | UUID-имена загружаемых файлов и префикс `SaveImage` на каждую генерацию + `overwrite=false`; общий `client_id`; результат по `prompt_id` | Реестр воркфлоу и отмена через `/interrupt` (этап 3; сейчас отмена кооперативная, чтобы не рвать общий слот) |
+| Клиент | `epoch` + `AbortController`; compose коалесцируется; `localStorage` хранит `sid` и восстанавливает слоты/углы/слайдеры/историю; задачи показывают стадию/прогресс и отменяются кнопкой | Восстановление активной задачи после перезагрузки, индикация очереди, e2e (этап 4) |
+| Тесты | `test_stage2.py`: рестарт, изоляция владельцев, TTL/квота, жизненный цикл задач, отмена, SSE, параллельные задачи, прерванные задачи, `/readyz` | Изоляция владельцев в e2e, нагрузочный тест 5–10 пользователей (этап 5) |
 
-Ограничения M1: один процесс (сессии и блокировки в памяти), `owner` пока не является
-границей безопасности, нет распределённой блокировки между процессами/воркерами —
-запускается один Uvicorn-воркер. Это согласовано с планом: SQLite/владельцы/задачи —
-этап 2, защищённый периметр — этап 5.
+Ограничения M2: один процесс (блокировки сессий в памяти), `X-Owner` пока не является
+границей безопасности (это делает аутентификация этапа 5), нет распределённой
+блокировки между процессами/воркерами — запускается один Uvicorn-воркер. SQLite
+хранит метаданные, но не изображения; история очистки остаётся в каталоге сессии.
+Восстановление активной задачи после перезагрузки страницы ещё не реализовано.
 
-### 0.5. Пайплайн композита и памяти (M1)
+### 0.5. Пайплайн композита и памяти
 
 1. `compose` переводит `quad` в пиксели базы, проверяет площадь (`contourArea ≥ 25`).
 2. ROI = bbox quad + отступ под растушёвку/освещение; за пределами ROI базовые пиксели
@@ -132,7 +151,7 @@ replacement/очистки/шага истории; `502/503/504` — ошибк
 4096×2731, все параметры по умолчанию — медиана **≈0,78 с**, preview 1400 px —
 **≈84 мс**, пик RSS **≈435 МБ** (бюджет этапа 1: ≤2 с / ≤200 мс / ≤500 МБ).
 
-### 0.6. Фронтенд M1 (`web/app.js`)
+### 0.6. Фронтенд (`web/app.js`)
 
 - Состояние `S`: `sid`, `epoch`, `hist {index,total,canUndo,canRedo}`, `busy`, `strokes`,
   `redoStrokes`, `quad`, `params`, `view`, `hasRepl`, `cleaned` и др.; `IMG` — загруженные
@@ -154,15 +173,19 @@ replacement/очистки/шага истории; `502/503/504` — ошибк
   загрузка проверяет расширение как fallback, если MIME пустой/не `image/*`; шрифты
   подключены локально (`fonts.css`, `web/fonts/`), без внешних CDN.
 
-### 0.7. Развёртывание и эксплуатация M1
+### 0.7. Развёртывание и эксплуатация
 
 - `Dockerfile`: `python:3.12-slim-bookworm`, зависимости из `server/requirements.txt`
   (точные пины), опционально `requirements-gpu.txt` при `INSTALL_LAMA=1`, копирование
   `server/` и `web/`, каталоги `/app/temp` и `/app/.cache` принадлежат пользователю
   `app` (`uid/gid 10001`), `USER app`, `HEALTHCHECK` на `/healthz`.
 - `docker-compose.yml`: сборка CPU-профиля, порт `${STUDIO_BIND:-127.0.0.1}:8000:8000`,
-  named volume `studio-temp:/app/temp`, `COMFYUI_URL` по умолчанию
-  `http://host.docker.internal:8188`, `extra_hosts: host-gateway`, healthcheck.
+  named volume `studio-temp:/app/temp` (каталоги сессий **и** SQLite `studio.db`),
+  `COMFYUI_URL` по умолчанию `http://host.docker.internal:8188`,
+  `extra_hosts: host-gateway`, healthcheck.
+- Очистка: TTL и квота настраиваются (`STUDIO_TTL_DRAFTS_DAYS`, `STUDIO_TTL_PINNED_DAYS`,
+  `STUDIO_MAX_GB`); фоновая задача работает при старте и раз в час, вручную —
+  `POST /api/v1/system/cleanup`, отчёт — `GET /api/v1/system/storage`.
 - `docker-compose.gpu.yml`: `INSTALL_LAMA=1`, reservation NVIDIA GPU, volume
   `lama-cache:/app/.cache` (кэш torch/весов LaMa).
 - Настройки — `.env` / переменные окружения (`.env.example`), см. также
@@ -170,20 +193,21 @@ replacement/очистки/шага истории; `502/503/504` — ошибк
   (нет аутентификации); для LAN — reverse proxy с TLS/auth или `STUDIO_BIND=0.0.0.0`
   в доверенной сети.
 
-### 0.8. Качество и проверки M1
+### 0.8. Качество и проверки
 
-- 65 pytest-тестов, покрытие строк ~91% (`pytest --cov=server`); тесты покрывают
+- 76 pytest-тестов, покрытие строк ~91% (`pytest --cov=server`); тесты покрывают
   пайплайн, историю, ComfyUI-адаптер (fake HTTP-сервер), API-валидацию, лимиты
-  413/422, path traversal, fallback LaMa, конкурентность и изоляцию сессий.
+  413/422, path traversal, fallback LaMa, конкурентность и изоляцию сессий,
+  рестарт с SQLite, изоляцию владельцев, задачи/отмену/SSE, TTL и квоты, `/readyz`.
 - `ruff check`, `ruff format --check`, `mypy server` (с плагином `pydantic.mypy`),
   `node --check web/app.js`, ESLint 9 — без ошибок.
 - CI: `ci/github-actions-ci.yml` (backend + frontend + docker build/smoke);
   активируется переносом в `.github/workflows/ci.yml` токеном со scope `workflow`.
 - Локально не проверялись: сборка Docker-образа (нет Docker CLI), живой ComfyUI и
   LaMa на GPU (нет GPU/весов) — контракт ComfyUI проверен fake-сервером.
-- Что осталось за рамками M1 (этап 2): SQLite-персистентность, реальные владельцы и
-  аутентификация, очередь задач с прогрессом/отменой, TTL/квоты, `/readyz`, JSON-логи
-  с request_id, восстановление UI из `localStorage`, e2e Playwright.
+- Что осталось за рамками M2 (этап 3+): реальная аутентификация (вместо `X-Owner`),
+  восстановление активной задачи после перезагрузки страницы, e2e Playwright,
+  провайдеры инпейнтинга и защитные маски.
 
 ---
 
