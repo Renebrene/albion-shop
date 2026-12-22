@@ -66,7 +66,9 @@ albion-shop/
 │   ├── fonts.css, fonts/    # self-hosted шрифты
 ├── tests/                   # pytest: pipeline, history, comfy, API smoke/конкурентность
 ├── scripts/bench_compose.py # бенчмарк 4096×2731: время и пик RSS
-├── docs/                    # архитектура, деплой, план, ревью
+├── scripts/check_models.py  # проверка качества удаления на GPU/ComfyUI (этап 3.7)
+├── scripts/download_models.py # загрузка весов LaMa (с докачкой)
+├── docs/                    # архитектура, деплой, план, ревью, модели (MODELS.md)
 ├── pyproject.toml           # ruff, mypy, pytest, coverage
 ├── Makefile                 # install/run/test/lint/fmt/bench/up/down
 ├── package.json, eslint.config.mjs, package-lock.json
@@ -96,7 +98,9 @@ uvicorn server.main:app --host 127.0.0.1 --port 8000
 ```
 
 Для GPU-инпейнтинга LaMa дополнительно установите `server/requirements-gpu.txt`
-(или соберите GPU-образ, см. ниже). Без LaMa автоматически используется OpenCV.
+(или соберите GPU-образ, см. ниже) и скачайте веса:
+`python scripts/download_models.py` (с докачкой, ~200 МБ). Без LaMa автоматически
+используется OpenCV.
 
 ## Docker
 
@@ -112,7 +116,7 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (89 тестов, ~90% строк)
+make test        # pytest с покрытием (100 тестов, ~90% строк)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
 make fmt         # автоисправление ruff
 make bench       # scripts/bench_compose.py — время и пик RSS
@@ -177,8 +181,8 @@ ESLint, сборка Docker-образа со smoke-проверкой `/healthz
 | `STUDIO_GPU_CONCURRENCY` | `1` | единый GPU-слот для LaMa и ComfyUI; остальные задачи ждут в очереди |
 | `STUDIO_DEFAULT_OWNER` | `local` | владелец сессий до этапа 2 |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | адрес ComfyUI |
-| `COMFYUI_CHECKPOINT` | пусто (первый из списка) | имя модели ComfyUI |
-| `COMFYUI_WORKFLOW` | `default` | шаблон воркфлоу (`server/workflows/*.json`) |
+| `COMFYUI_CHECKPOINT` | пусто (рекомендованный шаблоном или первый) | явное имя модели ComfyUI |
+| `COMFYUI_WORKFLOW` | `default` | шаблон воркфлоу (`default`, `sdxl-inpaint`; FLUX не поддерживается — см. `docs/MODELS.md`) |
 | `COMFYUI_NEGATIVE` | `blurry, low quality…` | негативный промт |
 | `COMFYUI_TIMEOUT` | `240` | таймаут генерации, с |
 | `STUDIO_ENABLE_DOCS` | `false` | включить `/docs` и OpenAPI |
@@ -197,10 +201,15 @@ ESLint, сборка Docker-образа со smoke-проверкой `/healthz
 ## Примечания
 
 - Веса LaMa (~200 МБ) скачиваются при первом инпейнте в `~/.cache/torch/hub/checkpoints/big-lama.pt`
-  (в GPU-контейнере — volume `lama-cache`). Без LaMa автоматически работает OpenCV.
+  (в GPU-контейнере — volume `lama-cache`) или заранее: `python scripts/download_models.py`.
+  Без LaMa автоматически работает OpenCV.
 - Режим промта требует запущенный ComfyUI с SD/SDXL-чекпойнтом; промт лучше писать
   на английском. Если нарисована маска — генерация идёт по ней, без маски кадр
-  перерисовывается целиком.
+  перерисовывается целиком. Для точного удаления по маске рекомендуется `LaMa`;
+  для SDXL-Inpaint выберите `COMFYUI_WORKFLOW=sdxl-inpaint` (шаблон сам выберет
+  чекпоинт `sd_xl_base_1.0_inpainting_0.1.safetensors`, если он есть в ComfyUI).
+  Сравнение движков, лицензии весов и замеры на RTX 3060 — в
+  [`docs/MODELS.md`](docs/MODELS.md).
 - Повторная очистка применяется к уже очищенному фото; Undo/Redo в панели истории
   позволяют вернуться к любому из сохранённых шагов (до `STUDIO_HISTORY_LIMIT`).
 - Путь `POST /api/v1/s/{sid}/export` не сохраняет `quad/params` в сессию: экспорт

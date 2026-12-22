@@ -794,7 +794,10 @@ const rollSeed = () => els.seedInput.value = Math.floor(Math.random() * 42949672
 els.btnSeed.addEventListener('click', rollSeed);
 els.btnQuadReset.addEventListener('click', () => { initQuad(); scheduleCompose(); toast('info', 'Углы сброшены по центру'); });
 els.engineSel.addEventListener('change', () => {
-  if (els.engineSel.value === 'lama' && !CAPS.lama) { els.engineSel.value = 'opencv'; toast('warn', 'LaMa не установлена на сервере'); }
+  if (els.engineSel.value === 'lama' && !CAPS.lama) {
+    els.engineSel.value = 'opencv';
+    toast('warn', CAPS.lama_installed ? 'Веса LaMa не загружены — запустите scripts/download_models.py' : 'LaMa не установлена на сервере (requirements-gpu.txt)');
+  }
 });
 els.fmtSel.addEventListener('change', () => {
   els.btnExportLabel.textContent = 'Скачать ' + (els.fmtSel.value === 'jpeg' ? 'JPEG' : 'PNG');
@@ -973,6 +976,7 @@ const applyCaps = wrap(async (force) => {
   const j = await api('/api/v1/caps' + (force ? '?force=1' : ''), null, 'GET');
   Object.assign(CAPS, j);
   els.chipLama.className = 'chip ' + (j.lama ? 'ok' : 'off');
+  els.chipLama.title = j.lama ? 'LaMa готова' : (j.lama_installed ? 'Веса LaMa не загружены — scripts/download_models.py' : 'LaMa не установлена (requirements-gpu.txt)');
   els.chipCuda.className = 'chip ' + (j.cuda ? 'ok' : 'off');
   els.chipComfy.className = 'chip ' + (j.comfyui ? 'ok' : 'off');
   els.chipComfy.title = j.comfyui ? ('ComfyUI: ' + (j.comfyui_model || 'модель не найдена')) : ('Недоступен: ' + j.comfyui_url);

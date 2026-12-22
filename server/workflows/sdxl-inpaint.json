@@ -1,9 +1,11 @@
 {
   "name": "sdxl-inpaint",
+  "checkpoint": "sd_xl_base_1.0_inpainting_0.1.safetensors",
+  "inpaint_model": true,
   "resolution": 1024,
   "grow_mask_by": 16,
   "sampler": "dpmpp_2m",
   "scheduler": "karras",
   "cfg": 7.0,
-  "denoise_default": 0.85
+  "denoise_default": 1.0
 }

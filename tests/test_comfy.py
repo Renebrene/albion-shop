@@ -346,3 +346,84 @@ def test_workflow_registry_and_fallback(tmp_path: Path) -> None:
     assert workflows.get("a", reg).name == "a"
     assert workflows.get("missing", reg).name == "default"
     assert {w["name"] for w in workflows.describe(reg)} == {"default", "a"}
+
+
+def test_comfy_inpaint_model_graph_and_checkpoint_preference() -> None:
+    base_png = make_image_bytes(16, 16)
+    mask_png = make_image_bytes(16, 16, (255, 255, 255))
+    wf = Workflow(name="inp", checkpoint="second.ckpt", inpaint_model=True, denoise_default=1.0)
+    with FakeComfy() as fake:
+        c = ComfyUI(url=fake.url, timeout=5.0, workflow=wf)
+        out = asyncio.run(c.generate(base_png, mask_png, "clean sky", 8, 1.0, 3))
+        assert out == fake.output_png
+        posted = fake.workflows[0]
+        assert posted["1"]["inputs"]["ckpt_name"] == "second.ckpt"
+        cond = posted["6"]
+        assert cond["class_type"] == "InpaintModelConditioning"
+        assert cond["inputs"]["pixels"] == ["2", 0]
+        assert cond["inputs"]["mask"] == ["3", 0]
+        assert cond["inputs"]["vae"] == ["1", 2]
+        assert cond["inputs"]["noise_mask"] is True
+        assert posted["7"]["inputs"]["positive"] == ["6", 0]
+        assert posted["7"]["inputs"]["negative"] == ["6", 1]
+        assert posted["7"]["inputs"]["latent_image"] == ["6", 2]
+        assert "grow_mask_by" not in cond["inputs"]
+
+    # Рекомендованных весов нет в ComfyUI — берём первый доступный checkpoint.
+    wf_missing = Workflow(name="inp", checkpoint="absent.ckpt", inpaint_model=True)
+    with FakeComfy() as fake:
+        c = ComfyUI(url=fake.url, timeout=5.0, workflow=wf_missing)
+        asyncio.run(c.generate(base_png, mask_png, "p", 4, 1.0, 1))
+        assert fake.workflows[0]["1"]["inputs"]["ckpt_name"] == "model.safetensors"
+
+
+def test_workflow_registry_parses_checkpoint_and_inpaint_model(tmp_path: Path) -> None:
+    from server import workflows
+
+    d = tmp_path / "wf"
+    d.mkdir()
+    (d / "sdxl-inpaint.json").write_text(
+        json.dumps(
+            {
+                "name": "sdxl-inpaint",
+                "checkpoint": "sd_xl_base_1.0_inpainting_0.1.safetensors",
+                "inpaint_model": True,
+                "resolution": 1024,
+                "denoise_default": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = workflows.load_registry(d)
+    wf = reg["sdxl-inpaint"]
+    assert wf.checkpoint == "sd_xl_base_1.0_inpainting_0.1.safetensors"
+    assert wf.inpaint_model is True
+    assert wf.denoise_default == 1.0
+    described = {w["name"]: w for w in workflows.describe(reg)}
+    assert described["sdxl-inpaint"]["inpaint_model"] is True
+    assert described["default"]["checkpoint"] == ""
+
+
+def test_comfy_inpaint_model_grows_mask_before_upload() -> None:
+    base_png = make_image_bytes(32, 32)
+    # Маленький белый квадрат в чёрной маске: после расширения белых пикселей больше.
+    mask = Image.new("L", (32, 32), 0)
+    for y in range(14, 18):
+        for x in range(14, 18):
+            mask.putpixel((x, y), 255)
+    buf = io.BytesIO()
+    mask.save(buf, "PNG")
+    wf = Workflow(name="inp", inpaint_model=True, grow_mask_by=3)
+    with FakeComfy() as fake:
+        c = ComfyUI(url=fake.url, timeout=5.0, workflow=wf)
+        asyncio.run(c.generate(base_png, buf.getvalue(), "p", 4, 1.0, 1))
+        uploaded = next(u for u in fake.uploads if u["name"].startswith("shield_mask_"))
+        start = uploaded["body"].find(b"\x89PNG\r\n\x1a\n")
+        end = uploaded["body"].find(b"IEND", start) + 8
+        grown = Image.open(io.BytesIO(uploaded["body"][start:end])).convert("L")
+        white = sum(1 for v in grown.getdata() if v > 127)
+        assert white > 16
+        assert grown.size == (32, 32)
+        # В графе маска всё ещё подаётся в InpaintModelConditioning.
+        posted = fake.workflows[0]
+        assert posted["6"]["class_type"] == "InpaintModelConditioning"

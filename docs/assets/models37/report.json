@@ -1,0 +1,111 @@
+{
+  "engines": [
+    "opencv",
+    "lama",
+    "mat",
+    "sdxl"
+  ],
+  "skipped": {},
+  "summary": {
+    "opencv": {
+      "psnr": 19.91,
+      "ssim": 0.6459,
+      "ms": 19
+    },
+    "lama": {
+      "psnr": 24.12,
+      "ssim": 0.7798,
+      "ms": 813
+    },
+    "mat": {
+      "psnr": 22.74,
+      "ssim": 0.7386,
+      "ms": 917
+    },
+    "sdxl": {
+      "psnr": 16.96,
+      "ssim": 0.5269,
+      "ms": 27134
+    }
+  },
+  "scenes": [
+    {
+      "scene": "sky",
+      "title": "Ветка на небе",
+      "metrics": {
+        "opencv": {
+          "psnr": 23.72,
+          "ssim": 0.7843,
+          "ms": 14
+        },
+        "lama": {
+          "psnr": 27.08,
+          "ssim": 0.8512,
+          "ms": 1344
+        },
+        "mat": {
+          "psnr": 26.88,
+          "ssim": 0.8531,
+          "ms": 1047
+        },
+        "sdxl": {
+          "psnr": 18.88,
+          "ssim": 0.647,
+          "ms": 26134
+        }
+      }
+    },
+    {
+      "scene": "foliage",
+      "title": "Провод на листве",
+      "metrics": {
+        "opencv": {
+          "psnr": 17.49,
+          "ssim": 0.6516,
+          "ms": 25
+        },
+        "lama": {
+          "psnr": 22.44,
+          "ssim": 0.8012,
+          "ms": 945
+        },
+        "mat": {
+          "psnr": 20.25,
+          "ssim": 0.7414,
+          "ms": 852
+        },
+        "sdxl": {
+          "psnr": 14.22,
+          "ssim": 0.4736,
+          "ms": 26129
+        }
+      }
+    },
+    {
+      "scene": "building",
+      "title": "Провод и ветка на фасаде",
+      "metrics": {
+        "opencv": {
+          "psnr": 18.54,
+          "ssim": 0.502,
+          "ms": 19
+        },
+        "lama": {
+          "psnr": 22.85,
+          "ssim": 0.6871,
+          "ms": 148
+        },
+        "mat": {
+          "psnr": 21.1,
+          "ssim": 0.6214,
+          "ms": 853
+        },
+        "sdxl": {
+          "psnr": 17.77,
+          "ssim": 0.4602,
+          "ms": 29139
+        }
+      }
+    }
+  ]
+}

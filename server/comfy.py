@@ -15,7 +15,9 @@ import time
 import uuid
 from typing import Any
 
+import cv2
 import httpx
+import numpy as np
 from PIL import Image
 
 from .config import DEFAULT_NEGATIVE
@@ -74,8 +76,12 @@ class ComfyUI:
             choices = data["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
         if not choices:
             raise RuntimeError("В ComfyUI не найдено ни одного checkpoint")
-        self._cache["model"] = choices[0]
-        return str(choices[0])
+        # Шаблон может рекомендовать свои веса (например, SDXL-Inpaint);
+        # если их нет в ComfyUI — берём первый доступный checkpoint.
+        preferred = self.workflow.checkpoint
+        model = preferred if preferred and preferred in choices else str(choices[0])
+        self._cache["model"] = model
+        return model
 
     async def _upload(self, c: httpx.AsyncClient, name: str, png: bytes) -> str:
         r = await c.post(
@@ -86,6 +92,25 @@ class ComfyUI:
         r.raise_for_status()
         j = r.json()
         return f"{j['subfolder']}/{j['name']}" if j.get("subfolder") else str(j["name"])
+
+    @staticmethod
+    def _grow_mask(mask_png: bytes, radius: int) -> bytes:
+        """Расширяет маску на radius px (в разрешении модели).
+
+        Нужно inpaint-чекпоинтам (SDXL-Inpaint): тонкий провод/ветка тоньше
+        одного латента (1/8 кадра), и без расширения модель почти не видит
+        маску — получается серый след. Композит на сервере всё равно идёт по
+        исходной маске пользователя.
+        """
+        if radius <= 0:
+            return mask_png
+        arr = cv2.imdecode(np.frombuffer(mask_png, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if arr is None:
+            return mask_png
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+        grown = cv2.dilate(arr, kernel)
+        ok, buf = cv2.imencode(".png", grown)
+        return buf.tobytes() if ok else mask_png
 
     @staticmethod
     def _prescale(png: bytes, resolution: int, resample: Image.Resampling) -> bytes:
@@ -143,6 +168,8 @@ class ComfyUI:
             base_png = self._prescale(base_png, wf_cfg.resolution, Image.Resampling.LANCZOS)
             if mask_png:
                 mask_png = self._prescale(mask_png, wf_cfg.resolution, Image.Resampling.BILINEAR)
+        if mask_png and wf_cfg.inpaint_model and wf_cfg.grow_mask_by > 0:
+            mask_png = self._grow_mask(mask_png, int(wf_cfg.grow_mask_by))
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=90.0)) as c:
             src_name = await self._upload(c, f"shield_src_{token}.png", base_png)
             wf: dict[str, Any] = {
@@ -180,15 +207,33 @@ class ComfyUI:
                     "class_type": "LoadImageMask",
                     "inputs": {"image": mask_name, "channel": "red"},
                 }
-                wf["6"] = {
-                    "class_type": "VAEEncodeForInpaint",
-                    "inputs": {
-                        "pixels": ["2", 0],
-                        "vae": ["1", 2],
-                        "mask": ["3", 0],
-                        "grow_mask_by": int(wf_cfg.grow_mask_by),
-                    },
-                }
+                if wf_cfg.inpaint_model:
+                    # Inpaint-чекпоинт (SDXL-Inpaint и т.п.) ждёт на вход 9
+                    # каналов: латент, маску и замаскированное изображение.
+                    wf["6"] = {
+                        "class_type": "InpaintModelConditioning",
+                        "inputs": {
+                            "positive": ["4", 0],
+                            "negative": ["5", 0],
+                            "vae": ["1", 2],
+                            "pixels": ["2", 0],
+                            "mask": ["3", 0],
+                            "noise_mask": True,
+                        },
+                    }
+                    wf["7"]["inputs"]["positive"] = ["6", 0]
+                    wf["7"]["inputs"]["negative"] = ["6", 1]
+                    wf["7"]["inputs"]["latent_image"] = ["6", 2]
+                else:
+                    wf["6"] = {
+                        "class_type": "VAEEncodeForInpaint",
+                        "inputs": {
+                            "pixels": ["2", 0],
+                            "vae": ["1", 2],
+                            "mask": ["3", 0],
+                            "grow_mask_by": int(wf_cfg.grow_mask_by),
+                        },
+                    }
             else:
                 wf["6"] = {
                     "class_type": "VAEEncode",

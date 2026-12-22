@@ -2,8 +2,12 @@
 
 Шаблон — JSON-файл в `server/workflows/` (каталог настраивается
 `COMFYUI_WORKFLOWS_DIR`), описывающий параметры графа, а не сам граф:
-`resolution` (прескейл кадра под модель), `grow_mask_by`, `sampler`,
-`scheduler`, `cfg`, `denoise_default`. Граф собирается в `comfy.py`, поэтому
+`resolution` (прескейл кадра под модель), `grow_mask_by` (для обычных
+моделей — параметр `VAEEncodeForInpaint`, для `inpaint_model` — расширение
+маски в Python до разрешения модели), `sampler`, `scheduler`, `cfg`,
+`denoise_default`, а также `checkpoint` (рекомендуемые веса) и
+`inpaint_model` (использовать `InpaintModelConditioning` для
+inpaint-чекпоинтов вроде SDXL-Inpaint). Граф собирается в `comfy.py`, поэтому
 новый шаблон под другую модель — это новый JSON без правки кода.
 
 Активный шаблон выбирается `COMFYUI_WORKFLOW` (по умолчанию `default`);
@@ -30,6 +34,8 @@ class Workflow:
     scheduler: str = "karras"
     cfg: float = 7.0
     denoise_default: float = 0.85
+    checkpoint: str = ""
+    inpaint_model: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, fallback_name: str) -> Workflow:
@@ -41,6 +47,8 @@ class Workflow:
             scheduler=str(data.get("scheduler", "karras")),
             cfg=float(data.get("cfg", 7.0)),
             denoise_default=float(data.get("denoise_default", 0.85)),
+            checkpoint=str(data.get("checkpoint") or ""),
+            inpaint_model=bool(data.get("inpaint_model", False)),
         )
 
 
@@ -79,6 +87,8 @@ def describe(registry: dict[str, Workflow]) -> list[dict[str, Any]]:
             "scheduler": w.scheduler,
             "cfg": w.cfg,
             "denoise_default": w.denoise_default,
+            "checkpoint": w.checkpoint,
+            "inpaint_model": w.inpaint_model,
         }
         for w in registry.values()
     ]

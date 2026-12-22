@@ -21,8 +21,8 @@
 | `server/history.py` | История очистки: `history.json` + `history/step_XXXX.png`, `cleaned.png` как текущий шаг. `apply_image` (новый шаг, отбрасывание redo-ветки, trim по лимиту, синхронизация `cleaned.png`), `undo`, `redo`, `public_state`, `summary`, `load` (санитизация путей/битого JSON). `HistoryError` → 409 |
 | `server/pipeline.py` | Чистые функции обработки: `save_upload`/`load_image_bgr`/`_prepare_image` (allowlist JPEG/PNG/WebP, лимит пикселей до декодирования, EXIF-транспонирование, альфа на белом, `max_side`), `validate_quad` (4 точки, конечность, выпуклость, без самопересечений, clamp `[-1,2]`, площадь), `decode_mask`/`dilate_mask`, `imwrite`/`imread` (атомарная запись tmp → replace, создание каталога), `inpaint` (OpenCV TELEA / LaMa с fallback и `note`), `composite_by_mask` (вне маски пиксели базы не меняются), `compose`/`compose_preview`, `lama_status`/`cuda_ready` |
 | `server/providers.py` | Реестр движков удаления: `InpaintProvider` (Protocol), `OpenCVProvider`, `LamaProvider`, `get(name)` с безопасным fallback, `engines()` для `/caps` |
-| `server/workflows.py` | Реестр воркфлоу-шаблонов ComfyUI из `server/workflows/*.json`: `resolution` (прескейл), `grow_mask_by`, `sampler`, `scheduler`, `cfg`, `denoise_default`; `load_registry`, `get` с fallback на `default`, `describe` для `/caps` |
-| `server/comfy.py` | `ComfyUI`: `alive(force)` с кэшем 10 с, `pick_model()` (настройка/кэш/первый чекпойнт ComfyUI), `generate()` под `asyncio.Semaphore`, уникальные UUID-имена входов `shield_src_<token>.png`/`shield_mask_<token>.png` и префикс выхода `shield_studio_<token>`, `overwrite=false`, сборка workflow, опрос `/history/{pid}` с настраиваемым `POLL_INTERVAL`, таймаут, ошибки `RuntimeError`/`TimeoutError` |
+| `server/workflows.py` | Реестр воркфлоу-шаблонов ComfyUI из `server/workflows/*.json`: `resolution` (прескейл), `grow_mask_by`, `sampler`, `scheduler`, `cfg`, `denoise_default`, `checkpoint` (рекомендуемые веса), `inpaint_model` (граф с `InpaintModelConditioning` для inpaint-чекпоинтов); `load_registry`, `get` с fallback на `default`, `describe` для `/caps` |
+| `server/comfy.py` | `ComfyUI`: `alive(force)` с кэшем 10 с, `pick_model()` (явная настройка → рекомендованный шаблоном → кэш → первый чекпойнт ComfyUI), `generate()` под `asyncio.Semaphore`, уникальные UUID-имена входов `shield_src_<token>.png`/`shield_mask_<token>.png` и префикс выхода `shield_studio_<token>`, `overwrite=false`, сборка workflow (`VAEEncodeForInpaint` или `InpaintModelConditioning` при `inpaint_model`), прескейл под `resolution`, опрос `/history/{pid}` с настраиваемым `POLL_INTERVAL`, таймаут, ошибки `RuntimeError`/`TimeoutError`, очистка истории/выходов |
 | `server/main.py` | `create_app(settings)` + `AppServices(settings, store, storage, maint, jobs, comfy, compose_sem, inpaint_sem)`; Pydantic-схемы (`ComposeBody`, `ExportBody`, `PromptBody`, `InpaintBody`, `PinBody`); роутеры API (`/api/v1` и временный алиас `/api`), файловый whitelist `/files/{sid}/{name}`, JSON-404 для неизвестных `/api/...`, `/healthz`, `/readyz`, middleware лимита `Content-Length` и request-id/JSON-лога, обработчики 422/500, раздача `web/`; `lifespan` запускает фоновую очистку и сервис задач |
 | `web/*` | SPA без сборщика: `index.html` (fonts.css, aria-label, кнопки Undo/Redo очистки), `style.css`, `app.js` (см. 0.6), self-hosted шрифты `web/fonts/` |
 | `tests/*` | `test_pipeline.py`, `test_history.py`, `test_comfy.py` (fake HTTP-сервер ComfyUI), `test_api_smoke.py` (сквозные сценарии и конкурентность), `test_stage2.py` (рестарт, владельцы, задачи, TTL/квоты, `/readyz`), `conftest.py` |
@@ -197,7 +197,7 @@ replacement/очистки/шага истории или сессия заня�
 
 ### 0.8. Качество и проверки
 
-- 89 pytest-тестов, покрытие строк ~90% (`pytest --cov=server`); тесты покрывают
+- 100 pytest-тестов, покрытие строк ~90% (`pytest --cov=server`); тесты покрывают
   пайплайн, историю, ComfyUI-адаптер (fake HTTP-сервер), API-валидацию, лимиты
   413/422, path traversal, fallback LaMa, конкурентность и изоляцию сессий,
   рестарт с SQLite, изоляцию владельцев, задачи/отмену/SSE, TTL и квоты, `/readyz`.
@@ -205,8 +205,10 @@ replacement/очистки/шага истории или сессия заня�
   `node --check web/app.js`, ESLint 9 — без ошибок.
 - CI: `ci/github-actions-ci.yml` (backend + frontend + docker build/smoke);
   активируется переносом в `.github/workflows/ci.yml` токеном со scope `workflow`.
-- Локально не проверялись: сборка Docker-образа (нет Docker CLI), живой ComfyUI и
-  LaMa на GPU (нет GPU/весов) — контракт ComfyUI проверен fake-сервером.
+- Проверено на RTX 3060 12 ГБ (не в CI): ComfyUI 0.32 (SDXL, SDXL-Inpaint, MAT),
+  LaMa на GPU, кадр 12 Мп через API; методика, лицензии и рекомендации —
+  [`docs/MODELS.md`](MODELS.md). Не проверялись локально: сборка Docker-образа
+  (нет Docker CLI) и FLUX.1 Fill (non-commercial, адаптер не поддерживает FLUX-граф).
 - Что осталось за рамками M2 (этап 3+): реальная аутентификация (вместо `X-Owner`),
   восстановление активной задачи после перезагрузки страницы, e2e Playwright,
   провайдеры инпейнтинга и защитные маски.

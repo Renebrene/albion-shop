@@ -15,7 +15,13 @@
   `COMFYUI_URL`. Без ComfyUI режим маски (OpenCV/LaMa) работает как обычно.
 - Веса LaMa (~200 МБ) для GPU-профиля: скачиваются при первом инпейнте в
   `~/.cache/torch/hub/checkpoints/big-lama.pt` (в контейнере — `/app/.cache`).
+  Надёжнее скачать заранее (с докачкой и проверкой размера):
+  `python scripts/download_models.py` (или `--dest /app/.cache/.../big-lama.pt`).
   Если нужен офлайн-путь, положите файл заранее и задайте `LAMA_WEIGHTS`.
+- ComfyUI: для SDXL-Inpaint положите чекпоинт
+  `sd_xl_base_1.0_inpainting_0.1.safetensors` в `ComfyUI/models/checkpoints` и
+  задайте `COMFYUI_WORKFLOW=sdxl-inpaint`; адаптер сам выберет его из шаблона.
+  Движки, лицензии и рекомендации — в [`MODELS.md`](MODELS.md).
 
 ## 2. Docker Compose (рекомендуется)
 
