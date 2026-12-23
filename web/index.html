@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Щит·Студия — замена рекламы на щите</title>
+<title>Фотомонтаж · Щит·Студия — замена рекламы на щите</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='4' y='5' width='24' height='14' rx='2' fill='%23FFB020'/%3E%3Crect x='14' y='19' width='4' height='9' fill='%23FF6A00'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="fonts.css">
 <link rel="stylesheet" href="style.css">
@@ -21,8 +21,8 @@
       <circle cx="31" cy="9" r="3" fill="#FF3D8A"/>
     </svg>
     <div class="brand-text">
-      <h1>ЩИТ·СТУДИЯ</h1>
-      <span>замена рекламы · ретушь · композитинг</span>
+      <h1>ФОТОМОНТАЖ</h1>
+      <span>Щит·Студия — замена рекламы · ретушь · композитинг</span>
     </div>
   </div>
   <div class="chips">
@@ -32,6 +32,7 @@
     <span class="chip session mono" id="chipSession" hidden></span>
   </div>
   <div class="top-actions">
+    <button class="btn ghost" id="btnHelp" title="Показать подсказки по работе" aria-label="Показать подсказки">?</button>
     <button class="btn ghost" id="btnNew">Новая сессия</button>
     <button class="btn primary" id="btnExport" disabled>
       <svg viewBox="0 0 16 16"><path d="M8 2v8m0 0l-3-3m3 3l3-3M3 13h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -73,7 +74,8 @@
     <div class="viewport" id="viewport">
       <canvas id="cvBase" aria-hidden="true"></canvas>
       <canvas id="cvPaint" aria-hidden="true"></canvas>
-      <canvas id="cvUi" aria-label="Холст редактора: рисуйте маску или тяните углы щита"></canvas>
+      <canvas id="cvUi" tabindex="0" role="application" aria-label="Холст редактора: рисуйте маску, перетаскивайте углы щита или двигайте их клавишами 1–4 и стрелками" aria-describedby="hints"></canvas>
+      <div class="stage-alert" id="quadAlert" role="alert" hidden></div>
 
       <div class="dropzone" id="dropzone">
         <svg class="dz-art" viewBox="0 0 220 150" aria-hidden="true">
@@ -101,6 +103,7 @@
       <div class="busy" id="busy" hidden>
         <div class="spin" aria-hidden="true"></div>
         <div class="busy-label" id="busyLabel">Обработка…</div>
+        <div class="busy-bar" id="busyBar" role="progressbar" aria-label="Прогресс задачи" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="busyBarFill"></i></div>
         <div class="mono busy-time" id="busyTime">0.0 с</div>
         <button class="btn ghost busy-cancel" id="btnJobCancel" hidden>Отменить</button>
       </div>
@@ -114,10 +117,27 @@
       <button class="slot" data-view="replacement" disabled><span class="slot-img"><img alt="Замена"><i class="slot-empty">3</i></span><span class="slot-label">Замена</span></button>
       <button class="slot" data-view="result" disabled><span class="slot-img"><img alt="Результат"><i class="slot-empty">4</i></span><span class="slot-label">Результат</span></button>
     </div>
-    <div class="hints mono"><span><b>B</b> кисть</span><span><b>E</b> ластик</span><span><b>[ ]</b> размер</span><span><b>Ctrl+Z</b> отмена</span><span><b>Ctrl+Shift+Z</b> вернуть</span><span><b>Ctrl+V</b> вставить фото</span><span><b>ПКМ</b> стирает</span></div>
+    <div class="timeline" id="timeline" hidden aria-label="Таймлайн очистки">
+      <span class="tl-title mono">Таймлайн</span>
+      <div class="tl-track" id="timelineTrack" role="group" aria-label="Шаги очистки"></div>
+    </div>
+    <div class="hints mono" id="hints"><span><b>B</b> кисть</span><span><b>E</b> ластик</span><span><b>P</b> защитить</span><span><b>O</b> поверх</span><span><b>[ ]</b> размер</span><span><b>1–4</b> угол</span><span><b>←↑↓→</b> сдвиг</span><span><b>Tab</b> угол</span><span><b>Ctrl+Z</b> отмена</span><span><b>Ctrl+Shift+Z</b> вернуть</span><span><b>Ctrl+V</b> вставить</span><span><b>ПКМ</b> стирает</span></div>
   </section>
 
   <aside class="panel" id="panel">
+    <section class="onboard" id="onboard" aria-label="Подсказки по работе" hidden>
+      <header>
+        <h3>4 шага до результата</h3>
+        <button class="btn ghost sm" id="btnOnboardClose" type="button">Понятно</button>
+      </header>
+      <ol>
+        <li><b>Фото щита</b> — перетащите, выберите файл или <b>Ctrl+V</b>.</li>
+        <li><b>Удалите лишнее</b> — закрасьте ветки/провода и нажмите «Убрать объекты»; кисть «Защитить» (P) бережёт пиксели.</li>
+        <li><b>Замена</b> — загрузите новую рекламу, потяните 4 угла щита (или выберите угол 1–4 и двигайте стрелками). Кисть «Оставить поверх» (O) вернёт провода поверх щита.</li>
+        <li><b>Цвет и экспорт</b> — подберите свет/цвет и скачайте PNG или JPEG; «до/после» сравнивает с исходником или очищенным фото.</li>
+      </ol>
+    </section>
+
     <section class="psec">
       <header><i>01</i><h3>Источник</h3></header>
       <div class="row">
@@ -165,6 +185,7 @@
       </div>
 
       <p class="note" id="shieldHint" hidden>Тяните <b>углы</b> — вставка повторяет перспективу щита. Тяните <b>внутри</b> — перенос всей области.</p>
+      <p class="note mono corner-info" id="cornerInfo" aria-live="polite" hidden></p>
       <div class="row clean-history" id="cleanHistory" hidden>
         <button class="btn ghost" id="btnCleanUndo" disabled>↶ Отменить очистку</button>
         <button class="btn ghost" id="btnCleanRedo" disabled>↷ Вернуть</button>
@@ -183,12 +204,23 @@
       <div class="row">
         <button class="btn ghost" id="btnReplPick">Выбрать файл</button>
         <button class="btn ghost" id="btnQuadReset" disabled>Сбросить углы</button>
+        <button class="btn ghost" id="btnQuadOrder" disabled title="Расставить углы по часовой стрелке: TL → TR → BR → BL">Упорядочить</button>
       </div>
       <p class="note gate-hint" id="gateHint">Загрузите фото замены — появятся живые регуляторы.</p>
       <div class="gated off" id="replGate">
-        <button class="btn ghost" id="btnParamsReset" type="button" title="Вернуть значения по умолчанию">Сбросить параметры</button>
-        <label class="ctl"><span class="ctl-name">Цвет сцены <output id="valColor">70%</output></span>
-          <input type="range" id="rngColor" min="0" max="100" step="1" value="70"></label>
+        <div class="row param-tools">
+          <button class="btn ghost sm" id="btnParamUndo" type="button" disabled title="Отменить изменение параметров (Ctrl+Alt+Z)" aria-label="Отменить изменение параметров">↶</button>
+          <button class="btn ghost sm" id="btnParamRedo" type="button" disabled title="Вернуть изменение параметров (Ctrl+Alt+Shift+Z)" aria-label="Повторить изменение параметров">↷</button>
+          <button class="btn ghost sm grow" id="btnParamsReset" type="button" title="Вернуть значения по умолчанию">Сбросить параметры</button>
+        </div>
+        <label class="ctl"><span class="ctl-name">Источник цвета и света</span>
+          <select id="statsSel" aria-label="Источник статистики цвета и света">
+            <option value="shield">Щит · внутри старой рекламы</option>
+            <option value="surround">Окружение · вокруг щита</option>
+            <option value="mix">Микс · щит + окружение</option>
+          </select></label>
+        <label class="ctl"><span class="ctl-name">Цветовая коррекция <small>(опция)</small> <output id="valColor">0%</output></span>
+          <input type="range" id="rngColor" min="0" max="100" step="1" value="0"></label>
         <label class="ctl"><span class="ctl-name">Освещение щита <output id="valLight">55%</output></span>
           <input type="range" id="rngLight" min="0" max="100" step="1" value="55"></label>
         <label class="ctl"><span class="ctl-name">Зерно плёнки <output id="valGrain">30%</output></span>
@@ -199,11 +231,25 @@
           <input type="range" id="rngFeather" min="0" max="30" step="1" value="6"></label>
         <label class="ctl"><span class="ctl-name">Непрозрачность <output id="valOpacity">100%</output></span>
           <input type="range" id="rngOpacity" min="0" max="100" step="1" value="100"></label>
+        <div class="ctl">
+          <span class="ctl-name">Пресеты параметров</span>
+          <div class="row preset-row">
+            <select id="presetSel" aria-label="Выбрать пресет"><option value="">— выбрать —</option></select>
+            <button class="btn ghost sm" id="btnPresetApply" type="button">Применить</button>
+          </div>
+          <div class="row preset-row">
+            <input type="text" id="presetName" maxlength="40" placeholder="Имя пресета" aria-label="Имя нового пресета">
+            <button class="btn ghost sm" id="btnPresetSave" type="button" title="Сохранить текущие параметры в сессии">Сохранить</button>
+            <button class="btn ghost sm danger" id="btnPresetDel" type="button" title="Удалить выбранный пресет" aria-label="Удалить выбранный пресет">✕</button>
+          </div>
+        </div>
       </div>
     </section>
 
     <section class="psec">
       <header><i>04</i><h3>Экспорт</h3></header>
+      <label class="ctl" id="compareCtl" hidden><span class="ctl-name">Сравнивать «до/после» с</span>
+        <select id="compareBaseSel"><option value="source">Исходником</option><option value="cleaned">Очищенным фото</option></select></label>
       <label class="ctl"><span class="ctl-name">Формат</span>
         <select id="fmtSel"><option value="png">PNG · без потерь</option><option value="jpeg">JPEG · 95%</option></select></label>
       <button class="btn primary wide" id="btnExport2" disabled>Скачать результат</button>

@@ -2,15 +2,30 @@
 'use strict';
 
 /* ═══ состояние ═══ */
+const PARAM_DEFAULTS = Object.freeze({
+  color: 0, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100, stats: 'shield',
+});
+const PARAM_SPECS = [
+  ['rngColor', 'valColor', 'color', v => v + '%'],
+  ['rngLight', 'valLight', 'light', v => v + '%'],
+  ['rngGrain', 'valGrain', 'grain', v => v + '%'],
+  ['rngBlur', 'valBlur', 'blur', v => v.toFixed(1) + ' px'],
+  ['rngFeather', 'valFeather', 'feather', v => v + ' px'],
+  ['rngOpacity', 'valOpacity', 'opacity', v => v + '%'],
+];
+const cloneParams = p => ({ ...PARAM_DEFAULTS, ...(p || {}) });
+
 const S = {
   sid: null, dir: null, srcW: 0, srcH: 0, replW: 0, replH: 0,
   mode: 'mask', tool: 'brush', brushSize: 48, maskOpacity: .5, dilate: 6,
   strokes: [], protectStrokes: [], occluderStrokes: [], redoStrokes: [], strokeSeq: 0, quad: null, view: null,
   cleaned: false, hasRepl: false, hasResult: false,
-  hist: { index: 0, total: 0, canUndo: false, canRedo: false },
+  hist: { index: 0, total: 0, canUndo: false, canRedo: false, entries: [] },
   epoch: 0,
-  params: { color: 70, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100 },
-  steps: 24, busy: false, guides: true, compare: false, comparePos: .5,
+  params: cloneParams(),
+  presets: {}, paramUndo: [], paramRedo: [],
+  steps: 24, busy: false, guides: true, compare: false, comparePos: .5, compareBase: 'source',
+  activeCorner: 0, quadError: null,
   hoverCorner: -1, hoverInside: false,
 };
 const CAPS = { lama: false, cuda: false, comfyui: false, comfyui_model: null };
@@ -21,17 +36,19 @@ const coarse = matchMedia('(pointer: coarse)').matches;
 
 const $ = id => document.getElementById(id);
 const els = {};
-['chipLama','chipCuda','chipComfy','chipSession','btnNew','btnExport','btnExportLabel','topProgress',
+['chipLama','chipCuda','chipComfy','chipSession','btnHelp','btnNew','btnExport','btnExportLabel','topProgress',
  'toolBrush','toolEraser','toolProtect','toolOccluder','btnUndo','btnRedo','btnClearMask','btnGuides','btnCompare','stageMeta','viewport',
- 'dropzone','dzPick','dzBar','cvBase','cvPaint','cvUi','busy','busyLabel','busyTime','renderDot','viewBadge',
- 'filmstrip','btnSourcePick','srcInfo','maskControls','promptControls','shieldHint','engineSel',
+ 'dropzone','dzPick','dzBar','cvBase','cvPaint','cvUi','quadAlert','busy','busyLabel','busyBar','busyBarFill','busyTime','renderDot','viewBadge',
+ 'filmstrip','timeline','timelineTrack','btnSourcePick','srcInfo','maskControls','promptControls','shieldHint','cornerInfo','engineSel',
  'rngBrush','valBrush','rngDilate','valDilate','rngMaskOp','valMaskOp','btnRunMask',
  'promptText','stepMinus','stepPlus','stepsVal','rngDenoise','valDenoise','seedInput','btnSeed',
  'btnRunPrompt','comfyHint','cleanHistory','btnCleanUndo','btnCleanRedo',
- 'replDrop','replThumb','replEmpty','btnReplPick','btnQuadReset',
+ 'replDrop','replThumb','replEmpty','btnReplPick','btnQuadReset','btnQuadOrder',
  'gateHint','replGate','rngColor','valColor','rngLight','valLight','rngGrain','valGrain','rngBlur','valBlur',
- 'rngFeather','valFeather','rngOpacity','valOpacity','fmtSel','btnExport2','btnCleanDl','tempNote','btnParamsReset',
- 'btnJobCancel',
+ 'rngFeather','valFeather','rngOpacity','valOpacity','statsSel','btnParamUndo','btnParamRedo','btnParamsReset',
+ 'presetSel','presetName','btnPresetSave','btnPresetApply','btnPresetDel',
+ 'compareCtl','compareBaseSel','fmtSel','btnExport2','btnCleanDl','tempNote',
+ 'btnJobCancel','onboard','btnOnboardClose','hints',
  'toasts','confirmBox','confirmTitle','confirmText','confirmOk','confirmCancel','fileSource','fileRepl']
  .forEach(id => els[id] = $(id));
 
@@ -71,7 +88,11 @@ async function api(path, body, method = 'POST', opts = {}) {
       signal: ctrl.signal,
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.detail || ('HTTP ' + r.status));
+    if (!r.ok) {
+      const err = new Error(j.detail || ('HTTP ' + r.status));
+      err.status = r.status;
+      throw err;
+    }
     return j;
   } finally {
     inflight.delete(ctrl);
@@ -150,16 +171,19 @@ function fitView() {
   V.ox = (V.vw - V.iw * V.k) / 2; V.oy = (V.vh - V.ih * V.k) / 2;
   els.stageMeta.textContent = `${V.iw}×${V.ih} · ${Math.round(V.k * 100)}%`;
 }
+const compareBaseImg = () => (S.compareBase === 'cleaned' && IMG.cleaned ? IMG.cleaned : IMG.source);
 function drawBase() {
   ctxB.clearRect(0, 0, V.vw, V.vh);
   const img = IMG[S.view];
   if (!img) { requestUi(); return; }
   const w = V.iw * V.k, h = V.ih * V.k;
   ctxB.drawImage(img, V.ox, V.oy, w, h);
-  if (S.compare && S.view === 'result' && IMG.source) {
+  const before = compareBaseImg();
+  if (S.compare && S.view === 'result' && before) {
+    // Левая часть — выбранная база сравнения (исходник или очищенное).
     const dx = V.ox + S.comparePos * w;
     ctxB.save(); ctxB.beginPath(); ctxB.rect(0, 0, dx, V.vh); ctxB.clip();
-    ctxB.drawImage(IMG.source, V.ox, V.oy, w, h); ctxB.restore();
+    ctxB.drawImage(before, V.ox, V.oy, w, h); ctxB.restore();
   }
   requestUi();
 }
@@ -256,6 +280,37 @@ function quadConvex(q) {
   }
   return pos === 4 || neg === 4;
 }
+function quadArea2(q) {
+  let a = 0;
+  for (let i = 0; i < 4; i++) {
+    const [x1, y1] = q[i], [x2, y2] = q[(i + 1) % 4];
+    a += x1 * y2 - x2 * y1;
+  }
+  return a;
+}
+function quadFinite(q) {
+  return Array.isArray(q) && q.length === 4 &&
+    q.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(+p[0]) && Number.isFinite(+p[1]));
+}
+function quadValid(q) {
+  return quadFinite(q) && quadConvex(q) && Math.abs(quadArea2(q)) > 1e-6;
+}
+function orderQuad(q) {
+  if (!quadFinite(q)) return null;
+  const pts = q.map(p => [+p[0], +p[1]]);
+  const cx = pts.reduce((s, p) => s + p[0], 0) / 4;
+  const cy = pts.reduce((s, p) => s + p[1], 0) / 4;
+  const ordered = pts
+    .map((p, i) => ({ p, ang: Math.atan2(p[1] - cy, p[0] - cx), i }))
+    .sort((a, b) => a.ang - b.ang || a.i - b.i)
+    .map(x => x.p);
+  let start = 0;
+  for (let i = 1; i < 4; i++)
+    if (ordered[i][0] + ordered[i][1] < ordered[start][0] + ordered[start][1]) start = i;
+  let rot = ordered.slice(start).concat(ordered.slice(0, start));
+  if (quadArea2(rot) < 0) rot = [rot[0], rot[3], rot[2], rot[1]];
+  return rot;
+}
 function pointInPoly(x, y, pts) {
   let inside = false;
   for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
@@ -271,21 +326,30 @@ function drawUi(t) {
     const pts = quadScreen();
     if (S.guides) {
       ctxU.save();
-      ctxU.strokeStyle = '#FFB020'; ctxU.lineWidth = 1.6;
+      ctxU.strokeStyle = S.quadError ? '#FF5252' : '#FFB020'; ctxU.lineWidth = 1.6;
       ctxU.setLineDash([7, 6]); ctxU.lineDashOffset = (reduced || S.mode !== 'shield') ? 0 : -(t / 45) % 13;
-      ctxU.shadowColor = 'rgba(255,176,32,.6)'; ctxU.shadowBlur = 7;
+      ctxU.shadowColor = S.quadError ? 'rgba(255,82,82,.6)' : 'rgba(255,176,32,.6)'; ctxU.shadowBlur = 7;
       ctxU.beginPath(); ctxU.moveTo(pts[0][0], pts[0][1]);
       for (let i = 1; i < 4; i++) ctxU.lineTo(pts[i][0], pts[i][1]);
       ctxU.closePath(); ctxU.stroke(); ctxU.restore();
     }
     if (S.mode === 'shield') {
       pts.forEach(([x, y], i) => {
-        const r = i === S.hoverCorner ? 9 : 6.5;
+        const bad = !!(S.quadError && S.quadError.corner === i);
+        const active = S.activeCorner === i;
+        const hover = S.hoverCorner === i;
+        const r = bad || hover ? 9.5 : active ? 8.5 : 7;
+        const color = bad ? '#FF5252' : hover ? '#FF3D8A' : active ? '#22D3EE' : '#FFB020';
         ctxU.save();
-        ctxU.shadowColor = 'rgba(255,176,32,.8)'; ctxU.shadowBlur = 10;
-        ctxU.fillStyle = '#0B0E14'; ctxU.strokeStyle = i === S.hoverCorner ? '#FF3D8A' : '#FFB020';
-        ctxU.lineWidth = 2.4;
+        ctxU.shadowColor = bad ? 'rgba(255,82,82,.85)' : active ? 'rgba(34,211,238,.75)' : 'rgba(255,176,32,.8)';
+        ctxU.shadowBlur = bad || active ? 12 : 10;
+        ctxU.fillStyle = '#0B0E14'; ctxU.strokeStyle = color;
+        ctxU.lineWidth = active || bad ? 2.8 : 2.4;
         ctxU.beginPath(); ctxU.arc(x, y, r, 0, 7); ctxU.fill(); ctxU.stroke();
+        ctxU.shadowBlur = 0; ctxU.fillStyle = color;
+        ctxU.font = '700 9px "JetBrains Mono", ui-monospace, monospace';
+        ctxU.textAlign = 'center'; ctxU.textBaseline = 'middle';
+        ctxU.fillText(String(i + 1), x, y + .5);
         ctxU.restore();
       });
     }
@@ -298,10 +362,13 @@ function drawUi(t) {
     const cy = V.oy + V.ih * V.k / 2;
     ctxU.fillStyle = '#0B0E14';
     ctxU.beginPath(); ctxU.arc(dx, cy, 13, 0, 7); ctxU.fill(); ctxU.stroke();
-    ctxU.fillStyle = '#22D3EE'; ctxU.font = '700 11px Manrope'; ctxU.textAlign = 'center'; ctxU.textBaseline = 'middle';
+    ctxU.fillStyle = '#22D3EE'; ctxU.font = '700 11px Manrope, system-ui'; ctxU.textAlign = 'center'; ctxU.textBaseline = 'middle';
     ctxU.fillText('‹›', dx, cy);
-    ctxU.font = '600 10px "JetBrains Mono"';
-    ctxU.fillText('ДО', dx - 26, V.oy + 14); ctxU.fillText('ПОСЛЕ', dx + 32, V.oy + 14);
+    ctxU.shadowBlur = 0;
+    ctxU.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+    const leftLabel = S.compareBase === 'cleaned' && IMG.cleaned ? 'ДО · ОЧИЩЕНО' : 'ДО · ИСХОДНИК';
+    ctxU.textAlign = 'right'; ctxU.fillText(leftLabel, dx - 20, V.oy + 16);
+    ctxU.textAlign = 'left'; ctxU.fillText('ПОСЛЕ', dx + 20, V.oy + 16);
     ctxU.restore();
   }
   if (ptr.inside && !S.busy && S.mode !== 'shield' && paintable()) {
@@ -320,8 +387,9 @@ requestUi();
 /* ═══ виды и режимы ═══ */
 function setView(v) {
   S.view = v;
-  if (v !== 'result') { S.compare = false; els.btnCompare.classList.remove('active'); }
+  if (v !== 'result') { S.compare = false; }
   fitView(); drawBase(); refreshPaintVis();
+  els.btnCompare.classList.toggle('active', S.compare);
   els.viewBadge.hidden = !v;
   if (v) {
     els.viewBadge.textContent = VIEW_LABEL[v];
@@ -333,11 +401,15 @@ function setView(v) {
 }
 function setMode(m) {
   S.mode = m;
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.mode === m));
+  document.querySelectorAll('.tab').forEach(t => {
+    const on = t.dataset.mode === m;
+    t.classList.toggle('active', on);
+    t.setAttribute('aria-selected', String(on));
+  });
   els.maskControls.hidden = m !== 'mask';
   els.promptControls.hidden = m !== 'prompt';
   els.shieldHint.hidden = m !== 'shield';
-  refreshPaintVis(); updateCursor(); updateGates(); requestUi();
+  refreshPaintVis(); updateCursor(); updateGates(); renderCornerInfo(); requestUi();
 }
 function setTool(t) {
   S.tool = t;
@@ -357,6 +429,38 @@ function setSlot(view, url) {
   if (url) { img.src = url; slot.classList.add('has'); slot.disabled = false; }
   else { img.removeAttribute('src'); slot.classList.remove('has', 'active'); slot.disabled = true; }
 }
+function showQuadAlert(msg, corner = null) {
+  S.quadError = { msg: String(msg || 'Некорректная геометрия щита'), corner };
+  els.quadAlert.textContent = S.quadError.msg;
+  els.quadAlert.hidden = false;
+  requestUi();
+}
+function clearQuadAlert() {
+  if (!S.quadError) return;
+  S.quadError = null;
+  els.quadAlert.hidden = true;
+}
+function renderCornerInfo() {
+  const i = S.activeCorner;
+  const show = S.mode === 'shield' && !!S.quad && S.view !== 'replacement' && S.view !== null &&
+    Number.isInteger(i) && i >= 0 && i < 4 && !S.busy;
+  els.cornerInfo.hidden = !show;
+  if (!show) return;
+  const q = S.quad[i];
+  const name = ['TL', 'TR', 'BR', 'BL'][i];
+  els.cornerInfo.textContent =
+    `Угол ${i + 1} · ${name} · x ${(q[0] * 100).toFixed(1)}% · y ${(q[1] * 100).toFixed(1)}% · Tab — следующий`;
+}
+function syncCompareControls(idle) {
+  const before = S.compareBase;
+  const cleanedOpt = els.compareBaseSel.querySelector('option[value="cleaned"]');
+  if (cleanedOpt) cleanedOpt.disabled = !S.cleaned;
+  if (S.compareBase === 'cleaned' && !S.cleaned) S.compareBase = 'source';
+  els.compareBaseSel.value = S.compareBase;
+  els.compareBaseSel.disabled = !(idle && S.hasResult);
+  els.compareCtl.hidden = !S.hasResult;
+  if (before !== S.compareBase && S.compare && S.view === 'result') drawBase();
+}
 function updateGates() {
   const idle = !S.busy;
   const paint = canPaint() && idle;
@@ -369,17 +473,39 @@ function updateGates() {
   els.toolBrush.disabled = els.toolEraser.disabled = els.toolProtect.disabled = !paint;
   els.toolOccluder.disabled = !(S.hasRepl && idle);
   els.btnExport.disabled = els.btnExport2.disabled = !(S.hasResult && S.quad && S.hasRepl && idle && !exportBusy);
-  els.btnCleanDl.disabled = !S.cleaned;
+  els.btnCleanDl.disabled = !S.cleaned || !idle;
   els.cleanHistory.hidden = !(S.hist.total > 0);
+  els.timeline.hidden = !(S.hist.total > 0);
+  els.timelineTrack.querySelectorAll('.tl-step').forEach(b => { b.disabled = !idle; });
   els.btnCleanUndo.disabled = !(S.hist.canUndo && idle);
   els.btnCleanRedo.disabled = !(S.hist.canRedo && idle);
   els.btnQuadReset.disabled = !S.hasRepl || !idle;
+  els.btnQuadOrder.disabled = !(S.hasRepl && S.quad && idle);
   els.btnNew.disabled = !idle;
   els.btnSourcePick.disabled = !idle;
   els.btnReplPick.disabled = !idle;
   els.replDrop.classList.toggle('disabled', !idle);
+  els.replDrop.setAttribute('aria-disabled', String(!idle));
   els.replGate.classList.toggle('off', !S.hasRepl);
   els.gateHint.hidden = S.hasRepl;
+  els.btnCompare.disabled = !(S.view === 'result' && S.hasResult && idle);
+  els.btnCompare.classList.toggle('active', S.compare);
+  els.btnCompare.title = S.compare ? 'Выключить сравнение до/после' : 'До / После';
+  const paramOff = !idle || !S.hasRepl;
+  els.statsSel.disabled = paramOff;
+  PARAM_SPECS.forEach(([rid]) => { els[rid].disabled = paramOff; });
+  els.btnParamsReset.disabled = paramOff;
+  els.btnParamUndo.disabled = !(S.paramUndo.length && idle);
+  els.btnParamRedo.disabled = !(S.paramRedo.length && idle);
+  const presetOff = paramOff || !S.sid;
+  els.presetSel.disabled = presetOff;
+  els.btnPresetApply.disabled = presetOff || !els.presetSel.value;
+  els.presetName.disabled = presetOff;
+  els.btnPresetSave.disabled = presetOff;
+  els.btnPresetDel.disabled = presetOff || !els.presetSel.value;
+  els.fmtSel.disabled = !idle;
+  syncCompareControls(idle);
+  renderCornerInfo();
   els.btnExportLabel.textContent = exportBusy
     ? 'Готовлю файл…'
     : 'Скачать ' + (els.fmtSel.value === 'jpeg' ? 'JPEG' : 'PNG');
@@ -402,20 +528,33 @@ function flash() {
 
 /* ═══ busy ═══ */
 let busyTimer = null, busyT0 = 0;
+function setBusyProgress(percent, label, indeterminate = false) {
+  const ind = indeterminate || !Number.isFinite(percent);
+  const p = ind ? 0 : clamp(percent, 0, 100);
+  els.busyBar.classList.toggle('indeterminate', ind);
+  els.busyBarFill.style.width = (ind ? 35 : p) + '%';
+  els.busyBar.setAttribute('aria-valuenow', String(Math.round(p)));
+  if (label != null) els.busyLabel.textContent = label;
+}
 function setBusy(on, label) {
   S.busy = on;
   els.busy.hidden = !on;
   els.topProgress.classList.toggle('run', on);
   if (on) {
-    els.busyLabel.textContent = label; busyT0 = performance.now();
+    busyT0 = performance.now();
+    els.busyTime.textContent = '0.0 с';
+    setBusyProgress(8, label || 'Обработка…');
     busyTimer = setInterval(() => {
       els.busyTime.textContent = ((performance.now() - busyT0) / 1000).toFixed(1) + ' с';
     }, 100);
-  } else { clearInterval(busyTimer); busyTimer = null; }
-  updateGates(); updateCursor(); requestUi();
+  } else {
+    clearInterval(busyTimer); busyTimer = null;
+    setBusyProgress(0, '');
+  }
+  updateGates(); updateCursor(); renderCornerInfo(); requestUi();
 }
 
-/* ═══ фоновые задачи: прогресс и отмена ═══ */
+/* ═══ фоновые задачи: прогресс, стадии и отмена ═══ */
 let jobCancelId = null;
 async function pollJob(id, epoch, sid) {
   for (;;) {
@@ -426,9 +565,14 @@ async function pollJob(id, epoch, sid) {
     if (j.status === 'error') throw new Error(j.error || 'Задача завершилась ошибкой');
     if (j.status === 'cancelled') throw new Error('Задача отменена');
     if (j.status === 'queued') {
-      els.busyLabel.textContent = 'В очереди' + (j.queue_position ? ` · позиция ${j.queue_position}` : '') + '…';
+      const stage = j.stage || 'в очереди: ждёт слот';
+      const pos = j.queue_position ? ` · позиция ${j.queue_position}` : '';
+      setBusyProgress(null, `${stage}${pos}…`, true);
     } else if (j.stage) {
-      els.busyLabel.textContent = j.stage + (j.progress ? ` · ${Math.round(j.progress)}%` : '');
+      const pg = Number(j.progress);
+      const known = Number.isFinite(pg) && pg > 0;
+      const pct = known ? ` · ${Math.round(pg)}%` : '';
+      setBusyProgress(known ? pg : null, `${j.stage}${pct}…`, !known);
     }
     await new Promise(r => setTimeout(r, 400));
   }
@@ -514,6 +658,9 @@ function initQuad() {
   let w = .62, h = w * ar;
   if (h > .7) { h = .7; w = h / ar; }
   S.quad = [[.5 - w / 2, .5 - h / 2], [.5 + w / 2, .5 - h / 2], [.5 + w / 2, .5 + h / 2], [.5 - w / 2, .5 + h / 2]];
+  S.activeCorner = 0;
+  clearQuadAlert();
+  renderCornerInfo();
 }
 
 /* ═══ композитинг (живой предпросмотр) ═══ */
@@ -551,10 +698,14 @@ async function doCompose() {
     const img = await loadImg(j.url);
     if (seq !== reqSeq || epoch !== S.epoch || sid !== S.sid) return;
     IMG.result = img; S.hasResult = true;
+    clearQuadAlert();
     setSlot('result', j.url);
     setView('result'); flash(); updateGates();
   } catch (e) {
-    if (e.name !== 'AbortError' && seq === reqSeq && epoch === S.epoch) toastErr(e.message);
+    if (e.name !== 'AbortError' && seq === reqSeq && epoch === S.epoch) {
+      if (e.status === 422) showQuadAlert(e.message);
+      else toastErr(e.message);
+    }
   } finally {
     if (epoch === S.epoch) {
       if (seq === reqSeq) { composeBusy = false; composeAbort = null; }
@@ -565,13 +716,75 @@ async function doCompose() {
 }
 
 /* ═══ удаление объектов и история очистки ═══ */
+const engineName = e => e === 'lama' ? 'LaMa' : e === 'comfyui' ? 'ComfyUI' : 'OpenCV';
 function applyHistory(j) {
+  if (!j) return;
   S.hist = {
     index: Number.isFinite(j.index) ? j.index : S.hist.index,
     total: Number.isFinite(j.total) ? j.total : S.hist.total,
     canUndo: !!j.can_undo, canRedo: !!j.can_redo,
+    entries: Array.isArray(j.entries) ? j.entries : S.hist.entries,
   };
+  renderTimeline();
   updateGates();
+}
+function renderTimeline() {
+  const total = S.hist.total || 0;
+  els.timeline.hidden = !(total > 0);
+  els.timelineTrack.replaceChildren();
+  if (!total) return;
+  const entries = S.hist.entries || [];
+  const addStep = (index, num, label, sub, title) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'tl-step';
+    const active = index === S.hist.index;
+    b.classList.add(active ? 'active' : index < S.hist.index ? 'done' : 'future');
+    b.dataset.index = String(index);
+    if (active) b.setAttribute('aria-current', 'step');
+    b.title = title;
+    b.setAttribute('aria-label', index === 0
+      ? 'Показать исходник (шаг 0)'
+      : `Перейти к шагу ${index} из ${total}: ${label}`);
+    const n = document.createElement('span'); n.className = 'tl-num mono'; n.textContent = num;
+    const t = document.createElement('span'); t.className = 'tl-lbl'; t.textContent = label;
+    b.append(n, t);
+    if (sub) {
+      const s = document.createElement('span'); s.className = 'tl-sub mono'; s.textContent = sub;
+      b.appendChild(s);
+    }
+    b.disabled = S.busy;
+    b.addEventListener('click', () => goToHistory(index));
+    els.timelineTrack.appendChild(b);
+  };
+  addStep(0, '0', 'Исходник', '', 'Показать исходное фото без очистки');
+  for (let i = 0; i < total; i++) {
+    const e = entries[i];
+    if (!e) { addStep(i + 1, String(i + 1), 'Шаг ' + (i + 1), '', 'Шаг истории'); continue; }
+    const ms = Number(e.ms);
+    const sub = Number.isFinite(ms) && ms > 0
+      ? (ms < 10000 ? (ms / 1000).toFixed(1) : String(Math.round(ms / 1000))) + ' с'
+      : '';
+    const title = `Шаг ${i + 1}: ${engineName(e.engine)}` + (e.note ? ` · ${e.note}` : '') +
+      (Number.isFinite(ms) ? ` · ${ms} мс` : '');
+    addStep(i + 1, String(i + 1), engineName(e.engine), sub, title);
+  }
+}
+async function applyCleanResult(j, epoch, sid) {
+  if (!j || epoch !== S.epoch || sid !== S.sid) return false;
+  let img;
+  try { img = await loadImg(j.url); }
+  catch (e) { if (epoch === S.epoch) toastErr(e.message); return false; }
+  if (epoch !== S.epoch || sid !== S.sid) return false;
+  IMG.cleaned = img;
+  S.cleaned = true;
+  S.strokes = []; S.protectStrokes = []; S.occluderStrokes = []; S.redoStrokes = [];
+  replayStrokes();
+  applyHistory(j);
+  setSlot('cleaned', j.url);
+  setView('cleaned');
+  if (j.note) toast('warn', j.note);
+  return true;
 }
 const runMask = wrap(async () => {
   if (!S.strokes.length || S.busy) return;
@@ -582,14 +795,8 @@ const runMask = wrap(async () => {
     { mask: maskDataURL(), protect: S.protectStrokes.length ? protectDataURL() : null, engine, dilate: S.dilate },
     engine === 'lama' ? 'Удаляю объекты · LaMa…' : 'Удаляю объекты · OpenCV…',
   );
-  if (!j || epoch !== S.epoch || sid !== S.sid) return;
-  IMG.cleaned = await loadImg(j.url);
-  if (epoch !== S.epoch || sid !== S.sid) return;
-  S.cleaned = true; S.strokes = []; S.protectStrokes = []; S.redoStrokes = []; replayStrokes();
-  applyHistory(j);
-  setSlot('cleaned', j.url); setView('cleaned');
-  toast('success', `Готово за ${(j.ms / 1000).toFixed(1)} с · ${j.engine === 'lama' ? 'LaMa' : 'OpenCV'}`);
-  if (j.note) toast('warn', j.note);
+  if (!j || !(await applyCleanResult(j, epoch, sid))) return;
+  toast('success', `Готово за ${(j.ms / 1000).toFixed(1)} с · ${engineName(j.engine)}`);
   if (S.hasRepl) scheduleCompose();
 });
 const runPrompt = wrap(async () => {
@@ -606,14 +813,8 @@ const runPrompt = wrap(async () => {
     `/api/v1/s/${sid}/jobs/inpaint-prompt`, body,
     'Генерирую в ComfyUI… это может занять пару минут',
   );
-  if (!j || epoch !== S.epoch || sid !== S.sid) return;
-  IMG.cleaned = await loadImg(j.url);
-  if (epoch !== S.epoch || sid !== S.sid) return;
-  S.cleaned = true; S.strokes = []; S.protectStrokes = []; S.redoStrokes = []; replayStrokes();
-  applyHistory(j);
-  setSlot('cleaned', j.url); setView('cleaned');
+  if (!j || !(await applyCleanResult(j, epoch, sid))) return;
   toast('success', `ComfyUI готово за ${(j.ms / 1000).toFixed(0)} с`);
-  if (j.note) toast('warn', j.note);
   if (S.hasRepl) scheduleCompose();
 });
 const cleanStep = wrap(async kind => {
@@ -621,6 +822,7 @@ const cleanStep = wrap(async kind => {
   const epoch = S.epoch, sid = S.sid;
   cancelCompose();
   setBusy(true, kind === 'undo' ? 'Отменяю очистку…' : 'Возвращаю очистку…');
+  let applied = false;
   try {
     const j = await api(`/api/v1/s/${sid}/${kind === 'undo' ? 'undo-clean' : 'redo-clean'}`);
     if (epoch !== S.epoch || sid !== S.sid) return;
@@ -633,10 +835,72 @@ const cleanStep = wrap(async kind => {
     }
     applyHistory(j);
     setView(j.cleaned ? 'cleaned' : 'source');
-    if (S.hasRepl) scheduleCompose();
+    applied = true;
     toast('info', kind === 'undo' ? 'Очистка отменена' : 'Очистка возвращена');
-  } finally { if (epoch === S.epoch) setBusy(false); }
+  } finally {
+    if (epoch === S.epoch && sid === S.sid) {
+      setBusy(false);
+      if (applied && S.hasRepl && S.quad) scheduleCompose();
+    }
+  }
 });
+const goToHistory = wrap(async index => {
+  const target = Number(index);
+  if (!S.sid || S.busy || !Number.isInteger(target) || target < 0 || target === S.hist.index) return;
+  const epoch = S.epoch, sid = S.sid;
+  cancelCompose();
+  setBusy(true, target === 0 ? 'Возвращаю исходник…' : `Переход к шагу ${target}…`);
+  let applied = false;
+  try {
+    const j = await api(`/api/v1/s/${sid}/history/goto`, { index: target });
+    if (epoch !== S.epoch || sid !== S.sid) return;
+    if (j.cleaned) {
+      IMG.cleaned = await loadImg(j.url);
+      if (epoch !== S.epoch || sid !== S.sid) return;
+      S.cleaned = true; setSlot('cleaned', j.url);
+    } else {
+      delete IMG.cleaned; S.cleaned = false; setSlot('cleaned', null);
+    }
+    applyHistory(j);
+    setView(j.cleaned ? 'cleaned' : 'source');
+    applied = true;
+    toast('info', target === 0 ? 'Показан исходник' : `Шаг ${target} из ${j.total}`);
+  } finally {
+    if (epoch === S.epoch && sid === S.sid) {
+      setBusy(false);
+      if (applied && S.hasRepl && S.quad) scheduleCompose();
+    }
+  }
+});
+async function resumeActiveJob(sid, epoch) {
+  let jr;
+  try { jr = await api(`/api/v1/s/${sid}/jobs`, null, 'GET'); }
+  catch { return; }
+  if (epoch !== S.epoch || sid !== S.sid) return;
+  const jobs = Array.isArray(jr.jobs) ? jr.jobs : [];
+  const active = jobs.find(j => j.status === 'queued' || j.status === 'running');
+  if (!active) return;
+  cancelCompose();
+  jobCancelId = active.id;
+  els.btnJobCancel.hidden = false;
+  setBusy(true, active.stage || 'Восстановление фоновой задачи…');
+  let applied = false;
+  try {
+    const result = await pollJob(active.id, epoch, sid);
+    if (!result) return;
+    applied = await applyCleanResult(result, epoch, sid);
+    if (applied) toast('success', 'Фоновая задача завершена — результат применён');
+  } catch (e) {
+    if (e.name !== 'AbortError' && epoch === S.epoch) toast('error', e.message || String(e));
+  } finally {
+    jobCancelId = null;
+    els.btnJobCancel.hidden = true;
+    if (epoch === S.epoch && sid === S.sid) {
+      setBusy(false);
+      if (applied && S.hasRepl && S.quad) scheduleCompose();
+    }
+  }
+}
 
 /* ═══ указатель: маска / углы / разделитель ═══ */
 let drag = null;
@@ -662,6 +926,7 @@ function startPaint(e, p) {
 els.cvUi.addEventListener('pointerdown', e => {
   if (S.busy || !IMG[S.view] || drag) return;
   const p = toImg(e);
+  if (document.activeElement !== els.cvUi) els.cvUi.focus({ preventScroll: true });
   els.cvUi.setPointerCapture(e.pointerId);
   if (S.compare && S.view === 'result') {
     const dx = V.ox + S.comparePos * V.iw * V.k;
@@ -674,7 +939,12 @@ els.cvUi.addEventListener('pointerdown', e => {
   if (S.mode === 'shield' && S.quad && S.view !== 'replacement') {
     const pts = quadScreen(), hitR = coarse ? 24 : 13;
     for (let i = 0; i < 4; i++)
-      if (Math.hypot(p.x - pts[i][0], p.y - pts[i][1]) < hitR) { drag = { type: 'corner', i, id: e.pointerId }; return; }
+      if (Math.hypot(p.x - pts[i][0], p.y - pts[i][1]) < hitR) {
+        S.activeCorner = i;
+        renderCornerInfo();
+        drag = { type: 'corner', i, id: e.pointerId };
+        return;
+      }
     if (pointInPoly(p.x, p.y, pts)) { drag = { type: 'move', id: e.pointerId, last: p }; return; }
   }
   if (canPaint()) startPaint(e, p);
@@ -683,6 +953,7 @@ els.cvUi.addEventListener('pointermove', e => {
   const p = toImg(e);
   ptr.x = p.x; ptr.y = p.y; ptr.inside = true;
   if (!drag) {
+    const oldHover = S.hoverCorner, oldInside = S.hoverInside;
     S.hoverCorner = -1; S.hoverInside = false;
     if (S.mode === 'shield' && S.quad && S.view !== 'replacement') {
       const pts = quadScreen(), hitR = coarse ? 24 : 13;
@@ -690,6 +961,7 @@ els.cvUi.addEventListener('pointermove', e => {
         if (Math.hypot(p.x - pts[i][0], p.y - pts[i][1]) < hitR) { S.hoverCorner = i; break; }
       S.hoverInside = S.hoverCorner < 0 && pointInPoly(p.x, p.y, pts);
     }
+    if (oldHover !== S.hoverCorner || oldInside !== S.hoverInside) requestUi();
     updateCursor(); return;
   }
   if (e.pointerId !== drag.id) return;
@@ -700,11 +972,16 @@ els.cvUi.addEventListener('pointermove', e => {
   } else if (drag.type === 'corner') {
     const q = S.quad.slice();
     q[drag.i] = [clamp(p.nx, -.6, 1.6), clamp(p.ny, -.6, 1.6)];
-    if (quadConvex(q)) { S.quad = q; scheduleCompose(); }
+    if (quadValid(q)) {
+      S.quad = q; S.activeCorner = drag.i;
+      clearQuadAlert(); renderCornerInfo(); scheduleCompose(); requestUi();
+    } else {
+      showQuadAlert('Угол выходит за выпуклую форму щита — верните его внутрь', drag.i);
+    }
   } else if (drag.type === 'move') {
     const dx = p.nx - drag.last.nx, dy = p.ny - drag.last.ny;
     S.quad = S.quad.map(q => [clamp(q[0] + dx, -.6, 1.6), clamp(q[1] + dy, -.6, 1.6)]);
-    drag.last = p; scheduleCompose();
+    drag.last = p; clearQuadAlert(); renderCornerInfo(); scheduleCompose();
   } else if (drag.type === 'divider') {
     S.comparePos = clamp(p.nx, .02, .98); drawBase();
   }
@@ -713,13 +990,16 @@ function endDrag(e) {
   if (!drag || (e && e.pointerId !== drag.id)) return;
   const was = drag.type; drag = null;
   if (was === 'paint') updateGates();
-  if (was === 'corner' || was === 'move') scheduleCompose();
+  if (was === 'corner' || was === 'move') { renderCornerInfo(); scheduleCompose(); }
   if (was === 'paint' && S.tool === 'occluder') scheduleCompose();
-  updateCursor();
+  updateCursor(); requestUi();
 }
 els.cvUi.addEventListener('pointerup', endDrag);
 els.cvUi.addEventListener('pointercancel', endDrag);
-els.cvUi.addEventListener('pointerleave', () => { ptr.inside = false; });
+els.cvUi.addEventListener('pointerleave', () => {
+  ptr.inside = false;
+  if (!drag) { S.hoverCorner = -1; S.hoverInside = false; updateCursor(); requestUi(); }
+});
 
 /* ═══ слайдеры ═══ */
 function paintTrack(input) {
@@ -734,19 +1014,134 @@ bindRange(els.rngBrush, els.valBrush, v => v + ' px', v => S.brushSize = v);
 bindRange(els.rngDilate, els.valDilate, v => v + ' px', v => S.dilate = v);
 bindRange(els.rngMaskOp, els.valMaskOp, v => v + '%', v => { S.maskOpacity = v / 100; replayStrokes(); });
 bindRange(els.rngDenoise, els.valDenoise, v => v + '%', () => {});
-[['rngColor','valColor','color',v=>v+'%'],['rngLight','valLight','light',v=>v+'%'],
- ['rngGrain','valGrain','grain',v=>v+'%'],['rngBlur','valBlur','blur',v=>v.toFixed(1)+' px'],
- ['rngFeather','valFeather','feather',v=>v+' px'],['rngOpacity','valOpacity','opacity',v=>v+'%']]
- .forEach(([rid, oid, key, fmt]) =>
-   bindRange(els[rid], els[oid], fmt, v => { S.params[key] = v; scheduleCompose(); }));
 
-els.btnParamsReset.addEventListener('click', () => {
-  const def = { color: 70, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100 };
-  [['rngColor', 'color'], ['rngLight', 'light'], ['rngGrain', 'grain'],
-   ['rngBlur', 'blur'], ['rngFeather', 'feather'], ['rngOpacity', 'opacity']]
-    .forEach(([id, key]) => { els[id].value = def[key]; els[id].dispatchEvent(new Event('input')); });
-  toast('info', 'Параметры замены сброшены');
+/* ═══ параметры композита: история, пресеты, источник статистики ═══ */
+let syncingParams = false;
+let paramCoalesce = { key: '', t: 0 };
+function paintParamInputs() {
+  syncingParams = true;
+  try {
+    PARAM_SPECS.forEach(([rid, oid, key, fmt]) => {
+      const input = els[rid], v = Number(S.params[key]);
+      input.value = String(v);
+      paintTrack(input);
+      els[oid].textContent = fmt(v);
+    });
+    els.statsSel.value = S.params.stats;
+  } finally { syncingParams = false; }
+}
+function paramsEqual(a, b) {
+  for (const k of Object.keys(PARAM_DEFAULTS)) if (a[k] !== b[k]) return false;
+  return true;
+}
+function pushParamUndo(key) {
+  const now = performance.now();
+  if (key && paramCoalesce.key === key && now - paramCoalesce.t < 600) {
+    paramCoalesce.t = now;
+    return;
+  }
+  S.paramUndo.push(cloneParams(S.params));
+  if (S.paramUndo.length > 60) S.paramUndo.shift();
+  S.paramRedo = [];
+  paramCoalesce = { key: key || '', t: now };
+}
+function applyParams(next, opts = {}) {
+  const merged = cloneParams(next);
+  if (!['shield', 'surround', 'mix'].includes(merged.stats)) merged.stats = 'shield';
+  if (paramsEqual(S.params, merged)) return false;
+  if (opts.record !== false) pushParamUndo(opts.key || '');
+  S.params = merged;
+  paintParamInputs();
+  scheduleCompose();
+  updateGates();
+  return true;
+}
+function undoParams() {
+  if (S.busy || !S.paramUndo.length) return;
+  S.paramRedo.push(cloneParams(S.params));
+  if (S.paramRedo.length > 60) S.paramRedo.shift();
+  S.params = cloneParams(S.paramUndo.pop());
+  paramCoalesce = { key: '', t: 0 };
+  paintParamInputs(); scheduleCompose(); updateGates();
+  toast('info', 'Параметры отменены');
+}
+function redoParams() {
+  if (S.busy || !S.paramRedo.length) return;
+  S.paramUndo.push(cloneParams(S.params));
+  if (S.paramUndo.length > 60) S.paramUndo.shift();
+  S.params = cloneParams(S.paramRedo.pop());
+  paramCoalesce = { key: '', t: 0 };
+  paintParamInputs(); scheduleCompose(); updateGates();
+  toast('info', 'Параметры возвращены');
+}
+PARAM_SPECS.forEach(([rid, oid, key, fmt]) => {
+  const input = els[rid], out = els[oid];
+  const h = () => {
+    paintTrack(input);
+    out.textContent = fmt(+input.value);
+    if (syncingParams) return;
+    applyParams({ ...S.params, [key]: +input.value }, { key });
+  };
+  input.addEventListener('input', h);
+  paintTrack(input); out.textContent = fmt(+input.value);
 });
+els.statsSel.addEventListener('change', () => {
+  if (syncingParams) return;
+  applyParams({ ...S.params, stats: els.statsSel.value });
+});
+els.btnParamUndo.addEventListener('click', undoParams);
+els.btnParamRedo.addEventListener('click', redoParams);
+els.btnParamsReset.addEventListener('click', () => {
+  const changed = applyParams(PARAM_DEFAULTS);
+  toast('info', changed ? 'Параметры замены сброшены к значениям по умолчанию' : 'Параметры уже по умолчанию');
+});
+function renderPresets(selected) {
+  const prev = selected != null ? selected : els.presetSel.value;
+  const names = Object.keys(S.presets || {}).sort((a, b) => a.localeCompare(b, 'ru'));
+  const first = document.createElement('option');
+  first.value = '';
+  first.textContent = names.length ? '— выбрать —' : '— нет пресетов —';
+  els.presetSel.replaceChildren(first, ...names.map(name => {
+    const o = document.createElement('option'); o.value = name; o.textContent = name; return o;
+  }));
+  if (prev && names.includes(prev)) els.presetSel.value = prev;
+  updateGates();
+}
+els.presetSel.addEventListener('change', updateGates);
+els.btnPresetApply.addEventListener('click', () => {
+  const name = els.presetSel.value;
+  const p = S.presets[name];
+  if (!p) { toast('warn', 'Выберите сохранённый пресет'); return; }
+  updateGates();
+  if (applyParams(p, { record: true })) toast('success', `Пресет «${name}» применён`);
+  else toast('info', `Параметры уже совпадают с «${name}»`);
+});
+els.presetName.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); els.btnPresetSave.click(); }
+});
+els.btnPresetSave.addEventListener('click', wrap(async () => {
+  if (!S.sid) { toast('warn', 'Сначала загрузите фото щита'); return; }
+  if (S.busy) return;
+  const name = els.presetName.value.trim();
+  if (!name) { els.presetName.focus(); toast('warn', 'Введите имя пресета'); return; }
+  const epoch = S.epoch, sid = S.sid;
+  const j = await api(`/api/v1/s/${sid}/presets`, { name, params: cloneParams(S.params) });
+  if (epoch !== S.epoch || sid !== S.sid) return;
+  S.presets = j.presets || {};
+  els.presetName.value = '';
+  renderPresets(name);
+  toast('success', `Пресет «${name}» сохранён в сессии`);
+}));
+els.btnPresetDel.addEventListener('click', wrap(async () => {
+  const name = els.presetSel.value;
+  if (!name || !S.sid || S.busy) return;
+  const epoch = S.epoch, sid = S.sid;
+  const j = await api(`/api/v1/s/${sid}/presets/${encodeURIComponent(name)}`, null, 'DELETE');
+  if (epoch !== S.epoch || sid !== S.sid) return;
+  S.presets = j.presets || {};
+  renderPresets('');
+  toast('info', `Пресет «${name}» удалён`);
+}));
 
 /* ═══ прочие контролы ═══ */
 function undoStroke() {
@@ -780,8 +1175,21 @@ els.btnClearMask.addEventListener('click', () => {
 });
 els.btnGuides.addEventListener('click', () => { S.guides = !S.guides; els.btnGuides.classList.toggle('active', S.guides); });
 els.btnCompare.addEventListener('click', () => {
-  if (S.view !== 'result') return;
-  S.compare = !S.compare; els.btnCompare.classList.toggle('active', S.compare); drawBase(); updateCursor();
+  if (S.view !== 'result' || S.busy) return;
+  S.compare = !S.compare;
+  els.btnCompare.classList.toggle('active', S.compare);
+  drawBase(); updateGates(); updateCursor(); requestUi();
+});
+els.compareBaseSel.addEventListener('change', () => {
+  let v = els.compareBaseSel.value === 'cleaned' ? 'cleaned' : 'source';
+  if (v === 'cleaned' && !S.cleaned) {
+    v = 'source';
+    toast('warn', 'Очищенное фото ещё не готово — сравниваю с исходником');
+  }
+  S.compareBase = v;
+  els.compareBaseSel.value = v;
+  if (S.compare && S.view === 'result') drawBase();
+  requestUi();
 });
 els.btnRunMask.addEventListener('click', runMask);
 els.btnRunPrompt.addEventListener('click', runPrompt);
@@ -792,7 +1200,29 @@ els.stepMinus.addEventListener('click', () => { S.steps = clamp(S.steps - 2, 4, 
 els.stepPlus.addEventListener('click', () => { S.steps = clamp(S.steps + 2, 4, 60); els.stepsVal.textContent = S.steps; });
 const rollSeed = () => els.seedInput.value = Math.floor(Math.random() * 4294967295);
 els.btnSeed.addEventListener('click', rollSeed);
-els.btnQuadReset.addEventListener('click', () => { initQuad(); scheduleCompose(); toast('info', 'Углы сброшены по центру'); });
+els.btnQuadReset.addEventListener('click', () => {
+  if (!S.hasRepl || S.busy) return;
+  initQuad();
+  scheduleCompose();
+  toast('info', 'Углы сброшены по центру');
+});
+els.btnQuadOrder.addEventListener('click', () => {
+  if (!S.quad || !S.hasRepl || S.busy) return;
+  const ordered = orderQuad(S.quad);
+  if (!ordered || !quadValid(ordered)) {
+    showQuadAlert('Углы вырождены или самопересекаются — сдвиньте их и упорядочите снова');
+    return;
+  }
+  const changed = ordered.some((p, i) =>
+    Math.abs(p[0] - S.quad[i][0]) > 1e-9 || Math.abs(p[1] - S.quad[i][1]) > 1e-9);
+  S.quad = ordered;
+  S.activeCorner = 0;
+  clearQuadAlert();
+  renderCornerInfo();
+  scheduleCompose();
+  requestUi();
+  toast('info', changed ? 'Углы упорядочены: TL → TR → BR → BL' : 'Углы уже идут по часовой стрелке');
+});
 els.engineSel.addEventListener('change', () => {
   if (els.engineSel.value === 'lama' && !CAPS.lama) {
     els.engineSel.value = 'opencv';
@@ -891,7 +1321,57 @@ window.addEventListener('paste', e => {
   else uploadSource(f);
 });
 
-/* ═══ клавиатура ═══ */
+/* ═══ онбординг и клавиатура ═══ */
+const LS_ONBOARD = 'studio.onboard';
+function showOnboard(focusIt) {
+  els.onboard.hidden = false;
+  els.btnHelp.setAttribute('aria-expanded', 'true');
+  if (focusIt) {
+    els.onboard.scrollIntoView({ block: 'nearest', behavior: reduced ? 'auto' : 'smooth' });
+    els.btnOnboardClose.focus({ preventScroll: true });
+  }
+}
+function hideOnboard(persist = true) {
+  els.onboard.hidden = true;
+  els.btnHelp.setAttribute('aria-expanded', 'false');
+  if (persist) { try { localStorage.setItem(LS_ONBOARD, '1'); } catch { /* нет хранилища */ } }
+}
+els.btnHelp.setAttribute('aria-expanded', 'false');
+els.btnHelp.addEventListener('click', () => {
+  if (els.onboard.hidden) showOnboard(true);
+  else { hideOnboard(); els.btnHelp.focus(); }
+});
+els.btnOnboardClose.addEventListener('click', () => { hideOnboard(); els.btnHelp.focus(); });
+
+function canEditQuad() {
+  return !S.busy && !!S.quad && S.hasRepl && S.view !== 'replacement' && !!S.sid;
+}
+function setActiveCorner(i) {
+  if (!S.quad || !S.hasRepl || S.busy || S.view === 'replacement') return;
+  S.activeCorner = ((i % 4) + 4) % 4;
+  if (S.mode !== 'shield') setMode('shield');
+  else { renderCornerInfo(); requestUi(); }
+}
+function moveActiveCorner(dx, dy, big) {
+  if (!canEditQuad() || S.mode !== 'shield' || !Number.isInteger(S.activeCorner)) return false;
+  const step = big ? 10 : 1;
+  const sx = Math.max(1e-6, (V.k || 1) * Math.max(1, S.srcW));
+  const sy = Math.max(1e-6, (V.k || 1) * Math.max(1, S.srcH));
+  const i = S.activeCorner;
+  const q = S.quad.map(p => p.slice());
+  q[i] = [clamp(q[i][0] + dx * step / sx, -.6, 1.6), clamp(q[i][1] + dy * step / sy, -.6, 1.6)];
+  if (!quadValid(q)) {
+    showQuadAlert('Угол сделает щит невыпуклым или вырожденным — сдвиг отклонён', i);
+    return false;
+  }
+  S.quad = q;
+  clearQuadAlert();
+  renderCornerInfo();
+  scheduleCompose();
+  requestUi();
+  return true;
+}
+
 window.addEventListener('keydown', e => {
   if (!els.confirmBox.hidden) {
     if (e.key === 'Escape') { e.preventDefault(); hideConfirm(); return; }
@@ -905,15 +1385,49 @@ window.addEventListener('keydown', e => {
     if (e.key === 'Enter' && confirmCb) { e.preventDefault(); const cb = confirmCb; hideConfirm(); cb(); }
     return;
   }
-  if (e.target.closest('input,textarea,select')) return;
+  if (e.defaultPrevented) return;
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
+  // Параметры композита: Ctrl+Alt+Z / Ctrl+Alt+Shift+Z (в т.ч. при фокусе на слайдере).
+  if (mod && e.altKey && key === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) redoParams(); else undoParams();
+    return;
+  }
+  if (mod && e.altKey && key === 'y') { e.preventDefault(); redoParams(); return; }
+  const editingText = e.target instanceof Element && !!e.target.closest('input,textarea,select,[contenteditable]');
+  if (editingText) return;
+  // Tab по холсту перебирает углы 1→4, затем выпускает фокус дальше.
+  if (e.key === 'Tab' && document.activeElement === els.cvUi && canEditQuad() && S.mode === 'shield' && !mod && !e.altKey) {
+    const next = S.activeCorner + (e.shiftKey ? -1 : 1);
+    if (next >= 0 && next < 4) {
+      e.preventDefault();
+      setActiveCorner(next);
+      return;
+    }
+  }
   if (mod && key === 'z') {
     e.preventDefault();
     if (e.shiftKey) redoStroke(); else undoStroke();
     return;
   }
   if (mod && key === 'y') { e.preventDefault(); redoStroke(); return; }
+  if (!mod && !e.altKey && /^[1-4]$/.test(e.key)) {
+    if (S.quad && S.hasRepl && S.view !== 'replacement' && S.sid) {
+      e.preventDefault();
+      setActiveCorner(+e.key - 1);
+    }
+    return;
+  }
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+    if (S.mode === 'shield' && canEditQuad()) {
+      e.preventDefault();
+      const dx = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+      const dy = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+      moveActiveCorner(dx, dy, e.shiftKey);
+    }
+    return;
+  }
   const k = e.key.toLowerCase();
   if (k === 'b' || k === 'и') setTool('brush');
   if (k === 'e' || k === 'у') setTool('eraser');
@@ -940,8 +1454,18 @@ function resetState(full) {
   S.sid = S.dir = null; S.srcW = S.srcH = S.replW = S.replH = 0;
   S.strokes = []; S.protectStrokes = []; S.occluderStrokes = []; S.redoStrokes = []; S.quad = null;
   S.cleaned = S.hasRepl = S.hasResult = false;
-  S.hist = { index: 0, total: 0, canUndo: false, canRedo: false };
-  S.compare = false; S.hoverCorner = -1; S.hoverInside = false;
+  S.hist = { index: 0, total: 0, canUndo: false, canRedo: false, entries: [] };
+  S.compare = false; S.compareBase = 'source'; S.hoverCorner = -1; S.hoverInside = false;
+  S.activeCorner = 0; S.quadError = null;
+  els.quadAlert.hidden = true;
+  S.params = cloneParams();
+  S.paramUndo = []; S.paramRedo = [];
+  S.presets = {};
+  paramCoalesce = { key: '', t: 0 };
+  paintParamInputs();
+  renderPresets('');
+  renderTimeline();
+  renderCornerInfo();
   for (const k of Object.keys(IMG)) delete IMG[k];
   ['source', 'cleaned', 'replacement', 'result'].forEach(v => setSlot(v, null));
   els.replThumb.hidden = true; els.replThumb.removeAttribute('src');
@@ -951,9 +1475,6 @@ function resetState(full) {
   els.btnCompare.classList.remove('active');
   if (full) {
     rememberSession(null);
-    S.params = { color: 70, light: 55, grain: 30, blur: .6, feather: 6, opacity: 100 };
-    [['rngColor', 70], ['rngLight', 55], ['rngGrain', 30], ['rngBlur', .6], ['rngFeather', 6], ['rngOpacity', 100]]
-      .forEach(([id, v]) => { els[id].value = v; els[id].dispatchEvent(new Event('input')); });
     els.promptText.value = ''; S.steps = 24; els.stepsVal.textContent = 24; rollSeed();
     els.dropzone.style.display = '';
     setMode('mask'); setTool('brush');
@@ -997,14 +1518,6 @@ const applyCaps = wrap(async (force) => {
 [els.chipLama, els.chipCuda, els.chipComfy].forEach(c => c.addEventListener('click', () => applyCaps(true)));
 
 /* ═══ восстановление последней сессии ═══ */
-function syncParamInputs() {
-  [['rngColor', 'color'], ['rngLight', 'light'], ['rngGrain', 'grain'], ['rngBlur', 'blur'],
-   ['rngFeather', 'feather'], ['rngOpacity', 'opacity']]
-    .forEach(([id, key]) => {
-      const v = S.params[key];
-      if (Number.isFinite(v)) { els[id].value = v; els[id].dispatchEvent(new Event('input')); }
-    });
-}
 const restoreSession = wrap(async () => {
   let sid = null;
   try { sid = localStorage.getItem(LS_SID); } catch { /* нет хранилища */ }
@@ -1037,14 +1550,19 @@ const restoreSession = wrap(async () => {
   if (files['preview.jpg']) {
     IMG.result = await loadImg(files['preview.jpg']); S.hasResult = true; setSlot('result', files['preview.jpg']);
   }
-  if (st.quad) S.quad = st.quad;
-  if (st.params) { Object.assign(S.params, st.params); syncParamInputs(); }
+  if (st.quad && quadValid(st.quad)) S.quad = st.quad.map(p => [+p[0], +p[1]]);
+  S.params = cloneParams(st.params || {});
+  paintParamInputs();
+  S.presets = st.presets && typeof st.presets === 'object' ? st.presets : {};
+  renderPresets('');
   if (st.history) applyHistory(st.history);
   if (S.hasRepl) { if (!S.quad) initQuad(); setMode('shield'); }
+  else setMode('mask');
   sizeCanvases();
   setView(files['cleaned.png'] ? 'cleaned' : 'source');
   toast('info', 'Сессия восстановлена: ' + sid);
   if (S.hasRepl && S.quad) scheduleCompose();
+  resumeActiveJob(sid, S.epoch);
 });
 
 /* ═══ старт ═══ */
@@ -1054,6 +1572,7 @@ rollSeed();
 sizeCanvases();
 setMode('mask');
 updateGates();
+try { if (!localStorage.getItem(LS_ONBOARD)) showOnboard(false); } catch { showOnboard(false); }
 applyCaps(false).catch(() => toast('warn', 'Сервер не отвечает — обновите страницу'));
 restoreSession();
 })();
