@@ -225,3 +225,22 @@ def redo(s: Session) -> dict[str, Any]:
     _sync_cleaned(s, data)
     _save(s, data)
     return summary(data)
+
+
+def goto(s: Session, index: int) -> dict[str, Any]:
+    """Переход к любому шагу таймлайна (0 = исходник, N = шаг N).
+
+    Шаги после выбранного не удаляются: их можно вернуть через redo или
+    выбрать другой шаг на таймлайне.
+    """
+    data = load(s)
+    try:
+        target = int(index)
+    except (TypeError, ValueError) as exc:
+        raise HistoryError("Некорректный номер шага истории") from exc
+    if target < 0 or target > len(data["entries"]):
+        raise HistoryError("Шаг истории не найден")
+    data["index"] = target
+    _sync_cleaned(s, data)
+    _save(s, data)
+    return summary(data)

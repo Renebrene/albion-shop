@@ -27,6 +27,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException
 
@@ -45,7 +46,8 @@ class Session:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     quad: list[list[float]] | None = None
-    params: dict[str, float] = field(default_factory=dict)
+    params: dict[str, Any] = field(default_factory=dict)
+    presets: dict[str, dict[str, Any]] = field(default_factory=dict)
     pinned: bool = False
     # Изменяющие операции одной сессии выполняются последовательно.
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -103,6 +105,7 @@ class SessionStore:
                     updated_at=float(row["updated_at"]),
                     quad=row.get("quad"),
                     params=row.get("params") or {},
+                    presets=row.get("presets") or {},
                     pinned=bool(row.get("pinned")),
                 )
             self._sessions[sid] = s
@@ -187,6 +190,11 @@ class SessionStore:
             self.storage.update_session(
                 s.sid, quad=s.quad, params=s.params, updated_at=s.updated_at
             )
+
+    def save_presets(self, s: Session) -> None:
+        s.updated_at = time.time()
+        if self.storage:
+            self.storage.update_session(s.sid, presets=s.presets, updated_at=s.updated_at)
 
     def set_pinned(self, s: Session, pinned: bool) -> None:
         s.pinned = bool(pinned)

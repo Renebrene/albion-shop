@@ -59,6 +59,7 @@ ALLOWED_FILES = frozenset(
 )
 OWNER_RE = re.compile(r"^[0-9A-Za-z_.@-]{1,80}$")
 JOB_TERMINAL = ("done", "error", "cancelled")
+MAX_PRESETS = 20
 
 
 # --------------------------------------------------------------------------- #
@@ -91,12 +92,35 @@ class PromptBody(BaseModel):
 
 
 class ComposeParams(BaseModel):
-    color: float = Field(70, ge=0, le=100)
+    # По умолчанию переносится только яркость/освещение (color=0);
+    # цветовая коррекция — осознанная опция монтажёра.
+    color: float = Field(0, ge=0, le=100)
     light: float = Field(55, ge=0, le=100)
     grain: float = Field(30, ge=0, le=100)
     blur: float = Field(0.6, ge=0, le=8)
     feather: float = Field(6, ge=0, le=60)
     opacity: float = Field(100, ge=0, le=100)
+    # Источник статистики цвета/света/зерна: внутри щита, вокруг или оба.
+    stats: Literal["shield", "surround", "mix"] = "shield"
+
+
+class HistoryGotoBody(BaseModel):
+    index: int = Field(ge=0)
+
+
+class PresetBody(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    params: ComposeParams
+
+    @field_validator("name")
+    @classmethod
+    def _valid_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("Пустое имя пресета")
+        if any(ch in v for ch in ("/", "\\")) or any(ord(ch) < 32 for ch in v):
+            raise ValueError("Имя пресета содержит недопустимые символы")
+        return v
 
 
 class ComposeBody(BaseModel):
@@ -211,6 +235,7 @@ def _session_state(s: Session, hist: dict[str, Any] | None = None) -> dict[str, 
         "pinned": s.pinned,
         "quad": s.quad,
         "params": s.params,
+        "presets": {k: dict(v) for k, v in s.presets.items()},
         "files": {
             name: _file_url(s, name)
             for name in (
@@ -410,6 +435,7 @@ def build_router(svc: AppServices) -> APIRouter:
             summary = history.apply_image(
                 s, out, engine=used, note=note, ms=ms, limit=settings.STUDIO_HISTORY_LIMIT
             )
+            entries = history.public_state(s)["entries"]
             store.touch(s)
         return {
             "url": f"/files/{s.sid}/" + _bust("cleaned.png"),
@@ -417,6 +443,7 @@ def build_router(svc: AppServices) -> APIRouter:
             "engine": used,
             "note": note,
             **summary,
+            "entries": entries,
         }
 
     @router.post("/s/{sid}/inpaint")
@@ -487,7 +514,7 @@ def build_router(svc: AppServices) -> APIRouter:
             _progress(ctx, 85, "постобработка")
             note = None if mask_arr is not None else "Без маски кадр перерисован целиком"
 
-            def commit() -> tuple[int, int, dict[str, Any]]:
+            def commit() -> tuple[int, int, dict[str, Any], list[dict[str, Any]]]:
                 try:
                     img = pipeline.load_image_bgr(
                         result,
@@ -512,10 +539,11 @@ def build_router(svc: AppServices) -> APIRouter:
                 summary = history.apply_image(
                     s, img, engine="comfyui", note=note, ms=ms, limit=settings.STUDIO_HISTORY_LIMIT
                 )
+                entries = history.public_state(s)["entries"]
                 store.touch(s)
-                return int(img.shape[1]), int(img.shape[0]), summary
+                return int(img.shape[1]), int(img.shape[0]), summary, entries
 
-            w, h, summary = await run_in_threadpool(commit)
+            w, h, summary, entries = await run_in_threadpool(commit)
             return {
                 "url": f"/files/{s.sid}/" + _bust("cleaned.png"),
                 "ms": ms,
@@ -524,6 +552,7 @@ def build_router(svc: AppServices) -> APIRouter:
                 "engine": "comfyui",
                 "note": note,
                 **summary,
+                "entries": entries,
             }
         finally:
             s.lock.release()
@@ -620,37 +649,85 @@ def build_router(svc: AppServices) -> APIRouter:
         with s.lock:
             return history.public_state(s)
 
+    def clean_state(s: Session, sid: str) -> dict[str, Any]:
+        """Состояние таймлайна очистки + URL текущего cleaned.png."""
+        pub = history.public_state(s)
+        cleaned = int(pub["index"]) > 0
+        return {
+            **pub,
+            "cleaned": cleaned,
+            "url": f"/files/{sid}/" + _bust("cleaned.png") if cleaned else None,
+        }
+
     @router.post("/s/{sid}/undo-clean")
     def api_undo_clean(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
         s = store.get(sid, owner)
         with s.lock:
             try:
-                st = history.undo(s)
+                history.undo(s)
             except history.HistoryError as exc:
                 raise HTTPException(409, str(exc)) from exc
             store.touch(s)
-        cleaned = st["index"] > 0
-        return {
-            **st,
-            "cleaned": cleaned,
-            "url": f"/files/{sid}/" + _bust("cleaned.png") if cleaned else None,
-        }
+            return clean_state(s, sid)
 
     @router.post("/s/{sid}/redo-clean")
     def api_redo_clean(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
         s = store.get(sid, owner)
         with s.lock:
             try:
-                st = history.redo(s)
+                history.redo(s)
             except history.HistoryError as exc:
                 raise HTTPException(409, str(exc)) from exc
             store.touch(s)
-        cleaned = st["index"] > 0
-        return {
-            **st,
-            "cleaned": cleaned,
-            "url": f"/files/{sid}/" + _bust("cleaned.png"),
-        }
+            return clean_state(s, sid)
+
+    @router.post("/s/{sid}/history/goto")
+    def api_history_goto(
+        sid: str, body: HistoryGotoBody, owner: str = Depends(owner_of)
+    ) -> dict[str, Any]:
+        """Переход к любому шагу таймлайна: 0 — исходник, N — шаг N."""
+        s = store.get(sid, owner)
+        with s.lock:
+            try:
+                history.goto(s, body.index)
+            except history.HistoryError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            store.touch(s)
+            return clean_state(s, sid)
+
+    # ---------------------------------------------------------------- #
+    # Пресеты параметров композита (сохраняются в сессии)
+    # ---------------------------------------------------------------- #
+    def presets_copy(s: Session) -> dict[str, dict[str, Any]]:
+        return {k: dict(v) for k, v in s.presets.items()}
+
+    @router.get("/s/{sid}/presets")
+    def api_presets(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
+        with s.lock:
+            return {"presets": presets_copy(s)}
+
+    @router.post("/s/{sid}/presets")
+    def api_save_preset(
+        sid: str, body: PresetBody, owner: str = Depends(owner_of)
+    ) -> dict[str, Any]:
+        s = store.get(sid, owner)
+        with s.lock:
+            if body.name not in s.presets and len(s.presets) >= MAX_PRESETS:
+                raise HTTPException(422, f"Слишком много пресетов (максимум {MAX_PRESETS})")
+            s.presets[body.name] = body.params.model_dump()
+            store.save_presets(s)
+            return {"presets": presets_copy(s)}
+
+    @router.delete("/s/{sid}/presets/{name}")
+    def api_delete_preset(sid: str, name: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
+        with s.lock:
+            if name not in s.presets:
+                raise HTTPException(404, "Пресет не найден")
+            del s.presets[name]
+            store.save_presets(s)
+            return {"presets": presets_copy(s)}
 
     # ---------------------------------------------------------------- #
     # Сессии: список, состояние, закрепление, удаление
@@ -865,7 +942,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             storage.close()
 
     app = FastAPI(
-        title="Щит·Студия",
+        title="Фотомонтаж",
+        description="Удаление объектов и замена рекламы на щите (Щит·Студия)",
         docs_url="/docs" if settings.STUDIO_ENABLE_DOCS else None,
         redoc_url=None,
         lifespan=lifespan,

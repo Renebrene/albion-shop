@@ -358,7 +358,59 @@ def _inpaint_lama(img: np.ndarray, mask: np.ndarray, *, lama_side: int = LAMA_SI
 # --------------------------------------------------------------------------- #
 # Композитинг
 # --------------------------------------------------------------------------- #
-DEFAULT_PARAMS = {"color": 70, "light": 55, "grain": 30, "blur": 0.6, "feather": 6, "opacity": 100}
+# По умолчанию переносится только освещение/яркость (color=0): цветовая
+# коррекция — опция монтажёра, чтобы новая реклама не «плыла» по оттенку.
+DEFAULT_PARAMS: dict[str, Any] = {
+    "color": 0,
+    "light": 55,
+    "grain": 30,
+    "blur": 0.6,
+    "feather": 6,
+    "opacity": 100,
+    "stats": "shield",
+}
+STATS_SOURCES = frozenset({"shield", "surround", "mix"})
+
+
+def _quad_points(q: Any) -> list[tuple[float, float]]:
+    if not isinstance(q, (list, tuple)) or len(q) != 4:
+        raise QuadError("Нужны 4 угла щита")
+    pts: list[tuple[float, float]] = []
+    for pt in q:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise QuadError("Некорректный угол щита")
+        try:
+            x, y = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError) as exc:
+            raise QuadError("Некорректный угол щита") from exc
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise QuadError("Некорректный угол щита")
+        pts.append((x, y))
+    return pts
+
+
+def order_quad(q: Any) -> list[list[float]]:
+    """Автоупорядочивание 4 углов: [TL, TR, BR, BL] по часовой стрелке.
+
+    Полезно, если клиент прислал углы в произвольном порядке (например,
+    после распознавания или ручного ввода). Итог проходит validate_quad.
+    """
+    pts = _quad_points(q)
+    cx = sum(p[0] for p in pts) / 4.0
+    cy = sum(p[1] for p in pts) / 4.0
+    ordered = sorted(pts, key=lambda p: math.atan2(p[1] - cy, p[0] - cx))
+    # Начинаем с верхнего левого угла (минимальная сумма координат).
+    start = min(range(4), key=lambda i: ordered[i][0] + ordered[i][1])
+    ordered = ordered[start:] + ordered[:start]
+    # В координатах изображения (y вниз) обход TL→TR→BR→BL даёт
+    # положительную ориентированную площадь.
+    area2 = sum(
+        ordered[i][0] * ordered[(i + 1) % 4][1] - ordered[(i + 1) % 4][0] * ordered[i][1]
+        for i in range(4)
+    )
+    if area2 < 0:
+        ordered = [ordered[0], *reversed(ordered[1:])]
+    return validate_quad([[x, y] for x, y in ordered])
 
 
 def compose(
@@ -374,6 +426,8 @@ def compose(
     quad — 4 нормализованные точки [TL,TR,BR,BL]; scale — preview/full для px-параметров.
     occluder — маска 0/255 объектов перед щитом (провода, ветки): там альфа
     обнуляется, и остаются пиксели исходника.
+    stats — откуда брать статистику цвета/света/зерна: «shield» (внутри щита,
+    по умолчанию), «surround» (кольцо вокруг щита) или «mix» (щит + окружение).
     Обработка идёт только по ROI (bbox quad + отступ под растушёвку/освещение),
     поэтому память и время не зависят от площади всего кадра.
     """
@@ -392,9 +446,21 @@ def compose(
     sigma_light = max(W, H) / 45.0
     blur_px = max(0.0, float(p.get("blur", 0)) * scale)
     grain = max(0.0, min(1.0, float(p.get("grain", 0)) / 100.0))
+    stats = str(p.get("stats", "shield"))
+    if stats not in STATS_SOURCES:
+        raise ValueError(f"Неизвестный источник статистики: {stats}")
+
+    bbox_w = max(1.0, float(dst[:, 0].max() - dst[:, 0].min()))
+    bbox_h = max(1.0, float(dst[:, 1].max() - dst[:, 1].min()))
+    # Ширина кольца окружения для stats=surround/mix (в пикселях кадра).
+    ring_px = 0
+    if stats != "shield":
+        ring_px = max(6, min(160, int(round(0.08 * max(bbox_w, bbox_h)))))
 
     # Отступ ROI: гауссианы в OpenCV используют ядро радиуса ~4σ.
     margin = 2
+    if ring_px:
+        margin = max(margin, ring_px + 2)
     if f > 0.3:
         margin = max(margin, int(math.ceil(4.0 * f)) + 2)
     if k_light > 0:
@@ -444,8 +510,17 @@ def compose(
     sel = qm > 0
     if not sel.any():
         raise ValueError("Область щита вне кадра")
-    # Статистика цвета/освещения не учится на проводах и ветках поверх щита.
-    stats_sel = sel if occ_alpha is None else (sel & (occ_alpha <= 0.5))
+    # Статистика цвета/освещения/зерна не учится на проводах и ветках поверх
+    # щита. Источник: сам щит (shield), кольцо вокруг него (surround) или оба (mix).
+    stats_sel = sel
+    if stats != "shield":
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1))
+        ring = (cv2.dilate(qm, kernel) > 0) & ~sel
+        if occ_alpha is not None:
+            ring &= occ_alpha <= 0.5
+        stats_sel = ring if stats == "surround" else (sel | ring)
+    if occ_alpha is not None:
+        stats_sel = stats_sel & (occ_alpha <= 0.5)
     if not stats_sel.any():
         stats_sel = sel
 
@@ -475,7 +550,12 @@ def compose(
         base_lab = cv2.cvtColor(base_roi, cv2.COLOR_BGR2LAB)
         Lb = base_lab[..., 0].astype(np.float32)
         del base_lab
-        m = sel.astype(np.float32)
+        shade_mask = sel
+        if occ_alpha is not None:
+            shade_mask = sel & (occ_alpha <= 0.5)
+            if not shade_mask.any():
+                shade_mask = sel
+        m = shade_mask.astype(np.float32)
         # sigma_light — низкочастотное поле (≈ сторона кадра / 45). Считаем его
         # на уменьшенной копии ROI, чтобы ядро в сотни пикселей не тормозило
         # полный композит; результат масштабируется обратно билинейно.

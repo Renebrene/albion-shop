@@ -227,6 +227,72 @@ def test_compose_preview_matches_full_downscaled() -> None:
     assert diff < 20.0
 
 
+def test_default_params_brightness_only() -> None:
+    assert pipeline.DEFAULT_PARAMS["color"] == 0
+    assert pipeline.DEFAULT_PARAMS["stats"] == "shield"
+    base = _solid(100, 120, (255, 0, 0))
+    repl = _solid(30, 30, (0, 0, 255))
+    quad = [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]
+    out = pipeline.compose(base, repl, quad, dict(pipeline.DEFAULT_PARAMS))
+    # Режим «только яркость»: красная замена не перекрашивается в синий фон.
+    assert int(out[50, 60][2]) > int(out[50, 60][0])
+
+
+def test_order_quad_orders_shuffled_corners() -> None:
+    shuffled = [[0.9, 0.8], [0.1, 0.2], [0.1, 0.8], [0.9, 0.2]]
+    assert pipeline.order_quad(shuffled) == [
+        [0.1, 0.2],
+        [0.9, 0.2],
+        [0.9, 0.8],
+        [0.1, 0.8],
+    ]
+    with pytest.raises(pipeline.QuadError):
+        pipeline.order_quad([[0, 0], [1, 0], [1, 1]])
+    with pytest.raises(pipeline.QuadError):
+        pipeline.order_quad([[0, 0], [1, 0], [float("nan"), 1], [0, 1]])
+
+
+def test_compose_stats_sources() -> None:
+    base = _solid(120, 160, (0, 0, 255))  # красное окружение (BGR)
+    base[30:90, 40:120] = (255, 0, 0)  # синий старый щит
+    repl = _solid(40, 40, (255, 255, 255))  # белая замена
+    quad = [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+    p = _params(color=100)
+    out_shield = pipeline.compose(base, repl, quad, {**p, "stats": "shield"})
+    out_surround = pipeline.compose(base, repl, quad, {**p, "stats": "surround"})
+    out_mix = pipeline.compose(base, repl, quad, {**p, "stats": "mix"})
+    y, x = 60, 80
+    # Цвет щита синий → центр синий; окружение красное → центр красный.
+    assert int(out_shield[y, x][0]) > int(out_shield[y, x][2])
+    assert int(out_surround[y, x][2]) > int(out_surround[y, x][0])
+    assert not np.array_equal(out_mix, out_shield)
+    assert not np.array_equal(out_mix, out_surround)
+    with pytest.raises(ValueError):
+        pipeline.compose(base, repl, quad, {**p, "stats": "bogus"})
+
+
+def test_compose_stats_excludes_occluder_pixels() -> None:
+    base = _solid(120, 160, (255, 0, 0))  # синий фон
+    base[30:90, 40:80] = (0, 0, 0)  # тёмная половина щита под маской окклюдера
+    occluder = np.zeros((120, 160), np.uint8)
+    occluder[30:90, 40:80] = 255
+    repl = _solid(40, 40, (255, 255, 255))
+    quad = [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+    p = _params(color=100)
+    without = pipeline.compose(base, repl, quad, p)
+    with_occ = pipeline.compose(base, repl, quad, p, occluder=occluder)
+    clean_base = _solid(120, 160, (255, 0, 0))
+    ref = pipeline.compose(clean_base, repl, quad, p)
+    y, x = 60, 100  # вне окклюдера, внутри щита
+    # При исключении окклюдера статистика такая же, как у чистого синего щита.
+    assert int(with_occ[y, x][0]) > 240
+    assert np.abs(with_occ[y, x].astype(int) - ref[y, x].astype(int)).max() <= 2
+    # Без исключения чёрные пиксели под окклюдером заметно затемняют замену.
+    assert int(without[y, x][0]) < int(with_occ[y, x][0]) - 15
+    # Под самим окклюдером остаются исходные пиксели.
+    assert np.array_equal(with_occ[30:90, 40:80], base[30:90, 40:80])
+
+
 # --------------------------------------------------------------------------- #
 # composite_by_mask / inpaint
 # --------------------------------------------------------------------------- #

@@ -21,7 +21,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at REAL NOT NULL,
     quad       TEXT,
     params     TEXT,
+    presets    TEXT,
     pinned     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(owner_id, updated_at);
@@ -74,7 +75,13 @@ class Storage:
             self._db.executescript(_SCHEMA)
             version = int(self._db.execute("PRAGMA user_version").fetchone()[0])
             if version < SCHEMA_VERSION:
-                # Миграции будущих версий добавляются сюда пошагово.
+                # Миграции версий добавляются пошагово (v1 → v2: пресеты сессии).
+                cols = {
+                    str(r["name"])
+                    for r in self._db.execute("PRAGMA table_info(sessions)").fetchall()
+                }
+                if "presets" not in cols:
+                    self._db.execute("ALTER TABLE sessions ADD COLUMN presets TEXT")
                 self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self._db.commit()
 
@@ -111,12 +118,14 @@ class Storage:
         updated_at: float,
         title: str = "",
         quad: list[list[float]] | None = None,
-        params: dict[str, float] | None = None,
+        params: dict[str, Any] | None = None,
+        presets: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self._exec(
             """
-            INSERT INTO sessions (sid, owner_id, title, created_at, updated_at, quad, params)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO sessions (sid, owner_id, title, created_at, updated_at,
+                                  quad, params, presets)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(sid) DO UPDATE SET
                 updated_at = excluded.updated_at,
                 title = excluded.title
@@ -129,6 +138,7 @@ class Storage:
                 float(updated_at),
                 json.dumps(quad) if quad is not None else None,
                 json.dumps(params) if params is not None else None,
+                json.dumps(presets) if presets is not None else None,
             ),
         )
 
@@ -151,12 +161,12 @@ class Storage:
         return [_session_row(r) for r in rows]
 
     def update_session(self, sid: str, **fields: Any) -> None:
-        allowed = {"title", "quad", "params", "pinned", "updated_at", "owner_id"}
+        allowed = {"title", "quad", "params", "presets", "pinned", "updated_at", "owner_id"}
         sets, args = [], []
         for key, value in fields.items():
             if key not in allowed:
                 raise ValueError(f"Нельзя обновить поле сессии: {key}")
-            if key in ("quad", "params") and value is not None:
+            if key in ("quad", "params", "presets") and value is not None:
                 value = json.dumps(value)
             elif key == "pinned":
                 value = int(bool(value))
@@ -250,6 +260,7 @@ def _session_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     data["quad"] = json.loads(data["quad"]) if data.get("quad") else None
     data["params"] = json.loads(data["params"]) if data.get("params") else None
+    data["presets"] = json.loads(data["presets"]) if data.get("presets") else {}
     data["pinned"] = bool(data.get("pinned"))
     return data
 

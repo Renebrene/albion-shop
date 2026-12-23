@@ -32,7 +32,7 @@
 - **Безопасные загрузки:** только JPG/PNG/WebP, проверка лимита пикселей до декодирования, EXIF-ориентация, альфа на белом фоне, лимит размера по `Content-Length` и потоково (413), понятные 422 на битые файлы/JSON/маски/quad.
 - **Окклюзии поверх щита:** кисть «Оставить поверх» (`O`) на результате: провода/ветки перед щитом не закрашиваются новой рекламой (маска передаётся в compose/export как `occluder`).
 - **Защитная маска:** третья кисть «Защитить» — пиксели под ней не меняются при удалении (и для OpenCV/LaMa, и для ComfyUI); маска растеризуется в нативном разрешении исходника.
-- **История очистки:** шаги `history/step_XXXX.png` + `history.json`, Undo/Redo в UI; новый инпейнт после отмены отбрасывает redo-ветку; глубина ограничена `STUDIO_HISTORY_LIMIT`.
+- **История очистки:** шаги `history/step_XXXX.png` + `history.json`, Undo/Redo и переход к любому шагу таймлайна (`POST .../history/goto`); новый инпейнт после отмены отбрасывает redo-ветку; глубина ограничена `STUDIO_HISTORY_LIMIT`. Пресеты параметров композита сохраняются в сессии (`presets` в SQLite, миграция схемы v2).
 - **Экспорт по спецификации:** `POST /api/v1/s/{sid}/export` принимает `{base, quad, params, fmt}` и не зависит от последнего сохранённого compose; файл удаляется после отдачи.
 - **Клиент без гонок:** `epoch` + `AbortController`, коалесцирующий live-предпросмотр, dirty-флаг отрисовки, redo штрихов маски.
 - **Память под контролем:** композит по ROI, поле освещения на уменьшенной копии; на 4096×2731 ~0,72 с и пик RSS ~437 МБ.
@@ -146,15 +146,16 @@ ESLint, сборка Docker-образа со smoke-проверкой `/healthz
 | `POST /api/v1/s/{sid}/inpaint-prompt` | генерация ComfyUI `{prompt, mask?, steps, denoise, seed, dilate}` (синхронно) |
 | `POST /api/v1/s/{sid}/jobs/inpaint`, `.../jobs/inpaint-prompt` | те же операции как фоновые задачи: `202 {job_id}` |
 | `GET /api/v1/jobs/{id}`, `POST .../cancel`, `GET .../events` | статус/прогресс, отмена, SSE |
-| `POST /api/v1/s/{sid}/compose` | live-предпросмотр `{quad, params}` → `preview.jpg` |
+| `POST /api/v1/s/{sid}/compose` | live-предпросмотр `{quad, params, occluder?}` → `preview.jpg`; `params.stats` — `shield` / `surround` / `mix`, по умолчанию только яркость (`color: 0`) |
 | `POST /api/v1/s/{sid}/export` | экспорт `{quad, params, fmt, base}` → PNG/JPEG (stateless) |
 | `GET /api/v1/s/{sid}/export-cleaned` | скачать текущий `cleaned.png` |
-| `GET /api/v1/s/{sid}/history` | состояние истории очистки |
-| `POST /api/v1/s/{sid}/undo-clean`, `/redo-clean` | отменить/повторить шаг очистки |
+| `GET /api/v1/s/{sid}/history` | состояние истории очистки (шаги, активный индекс) |
+| `POST /api/v1/s/{sid}/undo-clean`, `/redo-clean`, `/history/goto {index}` | отменить/повторить шаг или перейти к любому шагу таймлайна |
+| `GET/POST /api/v1/s/{sid}/presets`, `DELETE .../presets/{name}` | пресеты параметров композита, сохраняются в сессии (до 20) |
 | `POST /api/v1/s/{sid}/pin` | закрепить сессию (не удаляется по TTL черновиков) |
 | `DELETE /api/v1/s/{sid}` | удалить сессию |
 | `GET /api/v1/system/storage`, `POST /system/cleanup` | занятое место/квота и ручная очистка |
-| `GET /files/{sid}/{name}` | только whitelist: `source.png`, `cleaned.png`, `replacement.png`, `preview.jpg`, `mask.png` |
+| `GET /files/{sid}/{name}` | только whitelist: `source.png`, `cleaned.png`, `replacement.png`, `preview.jpg`, `mask.png`, `occluder.png` |
 
 ## Переменные окружения
 

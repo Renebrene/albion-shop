@@ -146,6 +146,33 @@ def test_history_sanitizes_corrupt_json_and_unsafe_paths(tmp_path: Path) -> None
     assert pub["entries"][0]["active"] is True
 
 
+def test_history_goto_any_step(tmp_path: Path) -> None:
+    s = _session(tmp_path)
+    for i in range(3):
+        history.apply_image(
+            s, _img((10 * (i + 1), 0, 0)), engine="opencv", note=f"step {i + 1}", ms=i, limit=5
+        )
+    st = history.goto(s, 1)
+    assert st == {"index": 1, "total": 3, "can_undo": True, "can_redo": True}
+    assert pipeline.imread(s.dir / "cleaned.png")[0, 0].tolist() == [10, 0, 0]
+    pub = history.public_state(s)
+    assert [e["active"] for e in pub["entries"]] == [True, False, False]
+    # Переход вперёд и на исходник (index=0) не удаляет шаги redo-ветки.
+    history.goto(s, 3)
+    assert pipeline.imread(s.dir / "cleaned.png")[0, 0].tolist() == [30, 0, 0]
+    history.goto(s, 0)
+    assert not (s.dir / "cleaned.png").exists()
+    assert history.public_state(s)["can_redo"] is True
+    history.goto(s, 2)
+    assert pipeline.imread(s.dir / "cleaned.png")[0, 0].tolist() == [20, 0, 0]
+    # Выход за диапазон — понятная ошибка, состояние не меняется.
+    with pytest.raises(history.HistoryError):
+        history.goto(s, 4)
+    with pytest.raises(history.HistoryError):
+        history.goto(s, -1)
+    assert history.public_state(s)["index"] == 2
+
+
 def test_history_empty_session(tmp_path: Path) -> None:
     s = _session(tmp_path)
     with pytest.raises(history.HistoryError):
