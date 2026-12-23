@@ -7,7 +7,10 @@
 > `chat-export-1797806713754.json`; они оставлены как исторический контекст и
 > ссылочная база для находок `F-xx` из [`docs/REVIEW.md`](REVIEW.md).
 
-## 0. Актуальная архитектура M2 (после этапов 0–2)
+## 0. Актуальная архитектура M4 (после этапов 0–4)
+
+> Раздел 0 обновлён по итогам этапов 0–4: SQLite/задачи/TTL (M2), провайдеры
+> инпейнтинга и ComfyUI v2 (M3), окклюзии/валидация/пресеты/UX и ES-модули + e2e (M4).
 
 ### 0.1. Компоненты и карта модулей
 
@@ -24,11 +27,11 @@
 | `server/workflows.py` | Реестр воркфлоу-шаблонов ComfyUI из `server/workflows/*.json`: `resolution` (прескейл), `grow_mask_by`, `sampler`, `scheduler`, `cfg`, `denoise_default`, `checkpoint` (рекомендуемые веса), `inpaint_model` (граф с `InpaintModelConditioning` для inpaint-чекпоинтов); `load_registry`, `get` с fallback на `default`, `describe` для `/caps` |
 | `server/comfy.py` | `ComfyUI`: `alive(force)` с кэшем 10 с, `pick_model()` (явная настройка → рекомендованный шаблоном → кэш → первый чекпойнт ComfyUI), `generate()` под `asyncio.Semaphore`, уникальные UUID-имена входов `shield_src_<token>.png`/`shield_mask_<token>.png` и префикс выхода `shield_studio_<token>`, `overwrite=false`, сборка workflow (`VAEEncodeForInpaint` или `InpaintModelConditioning` при `inpaint_model`), прескейл под `resolution`, опрос `/history/{pid}` с настраиваемым `POLL_INTERVAL`, таймаут, ошибки `RuntimeError`/`TimeoutError`, очистка истории/выходов |
 | `server/main.py` | `create_app(settings)` + `AppServices(settings, store, storage, maint, jobs, comfy, compose_sem, inpaint_sem)`; Pydantic-схемы (`ComposeBody`, `ExportBody`, `PromptBody`, `InpaintBody`, `PinBody`); роутеры API (`/api/v1` и временный алиас `/api`), файловый whitelist `/files/{sid}/{name}`, JSON-404 для неизвестных `/api/...`, `/healthz`, `/readyz`, middleware лимита `Content-Length` и request-id/JSON-лога, обработчики 422/500, раздача `web/`; `lifespan` запускает фоновую очистку и сервис задач |
-| `web/*` | SPA без сборщика: `index.html` (fonts.css, aria-label, кнопки Undo/Redo очистки), `style.css`, `app.js` (см. 0.6), self-hosted шрифты `web/fonts/` |
-| `tests/*` | `test_pipeline.py`, `test_history.py`, `test_comfy.py` (fake HTTP-сервер ComfyUI), `test_api_smoke.py` (сквозные сценарии и конкурентность), `test_stage2.py` (рестарт, владельцы, задачи, TTL/квоты, `/readyz`), `conftest.py` |
+| `web/js/*` | SPA без сборщика на нативных ES-модулях: `index.html`, `style.css`, `main.js` (точка входа), `state.js` (состояние, DOM-ссылки, дефолты), `geometry.js` (выпуклость/площадь/упорядочивание/point-in-poly), `api.js` (fetch/XHR/тосты/подтверждение/скачивание), `canvas.js` (три слоя, маски, UI-отрисовка по требованию), `ui.js` (виды/режимы/гейты/busy/углы), `compose.js` (live-композит, экспорт, параметры, пресеты, quad, сравнение), `jobs.js` (опрос задач, отмена, восстановление), `history.js` (инпейнт, undo/redo/goto, таймлайн), `input.js` (кисть/углы/горячие клавиши), `session.js` (загрузки, сброс, восстановление, caps), `onboard.js` (онбординг); self-hosted шрифты `web/fonts/` |
+| `tests/*` | `test_pipeline.py`, `test_history.py`, `test_comfy.py` (fake HTTP-сервер ComfyUI), `test_api_smoke.py` (сквозные сценарии и конкурентность), `test_stage2.py` (рестарт, владельцы, задачи, TTL/квоты, `/readyz`), `test_stage3.py` (защитная маска, провайдеры), `test_stage4.py` (окклюдер, геометрия, статистика, пресеты, goto), `test_models_check.py`, `test_download_models.py`, `conftest.py`; `tests/e2e/editor.e2e.mjs` — Playwright-сценарий UI |
 | `scripts/bench_compose.py` | Бенчмарк `pipeline.compose` 4096×2731: время full/preview и пик RSS (`resource.getrusage`) |
 | `pyproject.toml`, `Makefile`, `package.json`, `eslint.config.mjs` | ruff, mypy (+`pydantic.mypy`), pytest/coverage, ESLint 9 + `globals`; команды `install/run/test/lint/fmt/bench/up/down` |
-| `ci/github-actions-ci.yml` | CI-воркфлоу (перенести в `.github/workflows/ci.yml` после выдачи токену scope `workflow`): backend (ruff check/format, mypy, pytest --cov, bench), frontend (node --check, ESLint), docker build + smoke `/healthz` |
+| `ci/github-actions-ci.yml` | CI-воркфлоу (перенести в `.github/workflows/ci.yml` после выдачи токену scope `workflow`): backend (ruff check/format, mypy, pytest --cov, bench), frontend (node --check, ESLint), e2e (Playwright + системный Chrome), docker build + smoke `/healthz` |
 | `Dockerfile`, `docker-compose*.yml`, `.dockerignore`, `.env.example` | Контейнер `python:3.12-slim-bookworm`, non-root `app`, healthcheck, named volumes, CPU/GPU-профили |
 
 ### 0.2. Поток запроса и состояние
@@ -121,14 +124,15 @@ replacement/очистки/шага истории или сессия заня�
 | Сериализация одной сессии | `Session.lock` (`threading.RLock`) для всех изменяющих операций; фоновые задачи того же вида дополнительно ограничены семафорами | JobService уже в M2; этап 3 добавляет провайдеров inpaint с теми же лимитами |
 | Глобальные CPU/GPU-лимиты | `compose_sem`, `inpaint_sem`, `asyncio.Semaphore` в `JobService` (`inpaint`, `prompt`) и в `ComfyUI`; **единый GPU-слот** `JobService._gpu` (`STUDIO_GPU_CONCURRENCY`, по умолчанию 1) для LaMa и ComfyUI; LaMa под `_LAMA_LOCK`; блокирующая работа — в threadpool | Очередь задач с приоритетами/таймаутами, провайдеры inpaint (этап 3), метрики очереди (этап 5) |
 | Уникальность входов/выходов ComfyUI | UUID-имена загружаемых файлов и префикс `SaveImage` на каждую генерацию + `overwrite=false`; общий `client_id`; результат по `prompt_id` | Реестр воркфлоу и отмена через `/interrupt` (этап 3; сейчас отмена кооперативная, чтобы не рвать общий слот) |
-| Клиент | `epoch` + `AbortController`; compose коалесцируется; `localStorage` хранит `sid` и восстанавливает слоты/углы/слайдеры/историю; задачи показывают стадию/прогресс и отменяются кнопкой | Восстановление активной задачи после перезагрузки, индикация очереди, e2e (этап 4) |
-| Тесты | `test_stage2.py`: рестарт, изоляция владельцев, TTL/квота, жизненный цикл задач, отмена, SSE, параллельные задачи, прерванные задачи, `/readyz` | Изоляция владельцев в e2e, нагрузочный тест 5–10 пользователей (этап 5) |
+| Клиент | `epoch` + `AbortController`; compose коалесцируется; `localStorage` хранит `sid` и восстанавливает слоты/углы/слайдеры/историю/пресеты; задачи показывают стадию/прогресс/позицию в очереди и отменяются кнопкой; активная задача подхватывается после перезагрузки (`GET /s/{sid}/jobs` → опрос → применение) | Сделано в этапе 4; e2e Playwright в `tests/e2e/editor.e2e.mjs` |
+| Тесты | `test_stage2.py`: рестарт, изоляция владельцев, TTL/квота, жизненный цикл задач, отмена, SSE, параллельные задачи, прерванные задачи, `/readyz`; `test_stage4.py`: окклюзии, геометрия, статистика, пресеты, goto | e2e (OpenCV-сценарий, 11 шагов UI); нагрузочный тест 5–10 пользователей (этап 5) |
 
 Ограничения M2: один процесс (блокировки сессий в памяти), `X-Owner` пока не является
 границей безопасности (это делает аутентификация этапа 5), нет распределённой
 блокировки между процессами/воркерами — запускается один Uvicorn-воркер. SQLite
 хранит метаданные, но не изображения; история очистки остаётся в каталоге сессии.
-Восстановление активной задачи после перезагрузки страницы ещё не реализовано.
+Восстановление активной задачи после перезагрузки страницы реализовано в M4
+(`resumeActiveJob` в `web/js/jobs.js`).
 
 ### 0.5. Пайплайн композита и памяти
 
@@ -154,27 +158,59 @@ replacement/очистки/шага истории или сессия заня�
 4096×2731, все параметры по умолчанию — медиана **≈0,78 с**, preview 1400 px —
 **≈84 мс**, пик RSS **≈435 МБ** (бюджет этапа 1: ≤2 с / ≤200 мс / ≤500 МБ).
 
-### 0.6. Фронтенд (`web/app.js`)
+### 0.6. Фронтенд (`web/js/*`, ES-модули)
 
-- Состояние `S`: `sid`, `epoch`, `hist {index,total,canUndo,canRedo}`, `busy`, `strokes`,
-  `redoStrokes`, `quad`, `params`, `view`, `hasRepl`, `cleaned` и др.; `IMG` — загруженные
-  представления; три canvas-слоя (база/маска/UI).
-- Сетевой слой (`api`) добавляет `AbortSignal`; `inflight`/`abortInflight()` отменяют
-  устаревшие запросы при сбросе/новой сессии; все продолжения проверяют `epoch` и `sid`.
-- Live-предпросмотр: `scheduleCompose()` коалесцирует запросы (один активный +
-  отложенный хвост), `cancelCompose()` отменяет при смене операции/сбросе.
-- Отрисовка UI по dirty-флагу (`requestUi()` → один `requestAnimationFrame` → `tickUi()`),
-  без постоянного rAF-цикла в простое.
-- История: `applyHistory(j)` обновляет `canUndo/canRedo`; кнопки Undo/Redo очистки
-  (`cleanStep('undo'|'redo')`) и Undo/Redo штрихов маски (`undoStroke`/`redoStroke`,
-  `Ctrl+Z`, `Ctrl+Shift+Z`/`Ctrl+Y`); после нового инпейнта redo-ветка масок сбрасывается.
-- Экспорт: `POST /api/v1/s/{sid}/export` с актуальными `quad/params/base/fmt`,
-  ответ — blob, скачивание через временную ссылку; имя файла из `Content-Disposition`.
-- Безопасность/доступность: `applyCaps` обновляет DOM через `textContent` (без
-  `innerHTML` с внешними данными); `aria-label` у иконочных кнопок; модалка с
-  `role="dialog"`, фокус-ловушкой `Tab` и возвратом фокуса; корректные `disabled`-состояния;
-  загрузка проверяет расширение как fallback, если MIME пустой/не `image/*`; шрифты
-  подключены локально (`fonts.css`, `web/fonts/`), без внешних CDN.
+- **Модули** (без сборщика, `<script type="module" src="js/main.js">`):
+  `state.js` (S, IMG, V, CAPS, `els`, дефолты параметров, `PARAM_SPECS`, `clamp`, `loadImg`),
+  `geometry.js` (чистые функции `quadConvex/quadArea2/quadFinite/quadValid/orderQuad/pointInPoly`),
+  `api.js` (JSON-fetch с `AbortSignal`, `xhrUpload` с прогрессом, тосты, confirm, downloadBlob),
+  `canvas.js` (три слоя, маски в нативном разрешении, UI-отрисовка по `requestUi()`),
+  `ui.js` (виды/режимы/инструменты, `updateGates`, busy-оверлей и `setBusyProgress`, алерты геометрии),
+  `compose.js` (live-предпросмотр, экспорт, параметры и их undo/redo, пресеты, quad, сравнение),
+  `jobs.js` (опрос задач/прогресс/очередь, отмена, `resumeActiveJob`), `history.js`
+  (инпейнт OpenCV/LaMa/ComfyUI, применение результата, undo/redo/goto, таймлайн),
+  `input.js` (указатель: маска/углы/разделитель, горячие клавиши), `session.js`
+  (загрузки/drag&drop/буфер, сброс, восстановление сессии и caps), `onboard.js`, `main.js`.
+- **Состояние `S`**: `sid`, `epoch`, `hist {index,total,canUndo,canRedo,entries}`, `busy`,
+  `strokes/protectStrokes/occluderStrokes/redoStrokes`, `quad`, `params` (по умолчанию
+  только яркость: `color:0`, `stats:'shield'`), `presets`, `paramUndo/paramRedo`,
+  `view` (`source|cleaned|replacement|result`), `hasRepl`, `cleaned`, `hasResult`,
+  `compare`, `compareBase` (`source|cleaned`), `comparePos`, `activeCorner`, `quadError`.
+- **Гонки и сеть:** `api()` бросает `Error.status` (422 от compose → алерт геометрии),
+  `inflight`/`abortInflight()` отменяют устаревшее при сбросе; все продолжения проверяют
+  `epoch`/`sid`; `scheduleCompose()` коалесцирует live-предпросмотр (один активный + хвост),
+  ответ с ошибкой конкретного угла не сбрасывает свежий `quadError`.
+- **Отрисовка:** `drawUi()` вызывается только по `requestUi()` (один rAF на изменения),
+  «марширующий» пунктир — только в режиме `shield` с включёнными направляющими; в простое
+  rAF-цикла нет.
+- **Таймлайн и история очистки:** `renderTimeline()` строит шаг 0 «Исходник» и шаги 1…N
+  из `history.public_state.entries` (движок, время, активный/пройденный/будущий);
+  `goToHistory(index)` → `POST .../history/goto`, обновляет слот cleaned и вид без удаления
+  redo-ветки. `cleanStep('undo'|'redo')` — кнопки Undo/Redo очистки; штрихи маски —
+  `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z`.
+- **Параметры и пресеты:** слайдеры (`PARAM_SPECS`) + `statsSel` (`shield|surround|mix`);
+  история параметров с коалесцированием 600 мс (`Ctrl+Alt+Z`/`Ctrl+Alt+Shift+Z`/`Ctrl+Alt+Y`,
+  кнопки, сброс к `PARAM_DEFAULTS`); пресеты в сессии (`renderPresets`, сохранить/применить/
+  удалить, имя 1…40 символов); `stats` меняется без сброса остальных параметров.
+- **Сравнение «до/после»:** на `result` — шторка с перетаскиванием; левая часть — `IMG.source`
+  или `IMG.cleaned` по `compareBaseSel` (`cleaned` disabled, если очистки нет); подписи
+  «ДО · ИСХОДНИК/ОЧИЩЕНО» и «ПОСЛЕ»; при смене базы перерисовывается `drawBase()`.
+- **Геометрия и клавиатура:** `orderQuad`/`quadValid` на клиенте; перетаскивание угла/всего
+  quad с подсветкой проблемного угла и `quadAlert`; `1`–`4` — активный угол, стрелки ±1 px
+  (`Shift` ±10 px), `Tab`/`Shift+Tab` — цикл углов 1→4, `B`/`E`/`P`/`O` — инструменты,
+  `[`/`]` — размер кисти. `initQuad()` сбрасывает углы по центру, `btnQuadOrder` —
+  упорядочивание TL→TR→BR→BL.
+- **BUSY/очередь/восстановление:** `pollJob()` показывает стадию, процент или
+  indeterminate-полосу «в очереди: ждёт слот · позиция N»; `resumeActiveJob()` после
+  перезагрузки находит queued/running задачу (`GET /s/{sid}/jobs`) и применяет результат.
+  `restoreSession()` восстанавливает слоты, quad, params, presets, history и view.
+- **Онбординг/доступность:** панель `#onboard` при первом заходе (`localStorage['studio.onboard']`),
+  кнопка «?» открывает повторно; `aria-label`, `aria-expanded`, `aria-current`, фокус-ловушка
+  и возврат фокуса в confirm; `prefers-reduced-motion`; все внешние строки — только `textContent`
+  (без `innerHTML`); шрифты локальные (`fonts.css`, `web/fonts/`).
+- **E2E:** `tests/e2e/editor.e2e.mjs` (playwright-core) сам поднимает временный FastAPI
+  (OpenCV, без ComfyUI) и проверяет полный сценарий монтажёра, скачивание экспорта,
+  восстановление сессии и отсутствие ошибок консоли; `npm run e2e`, `make e2e`.
 
 ### 0.7. Развёртывание и эксплуатация
 
@@ -198,21 +234,25 @@ replacement/очистки/шага истории или сессия заня�
 
 ### 0.8. Качество и проверки
 
-- 100 pytest-тестов, покрытие строк ~90% (`pytest --cov=server`); тесты покрывают
-  пайплайн, историю, ComfyUI-адаптер (fake HTTP-сервер), API-валидацию, лимиты
-  413/422, path traversal, fallback LaMa, конкурентность и изоляцию сессий,
-  рестарт с SQLite, изоляцию владельцев, задачи/отмену/SSE, TTL и квоты, `/readyz`.
+- 109 pytest-тестов, покрытие строк ~90% (`pytest --cov=server`); тесты покрывают
+  пайплайн, историю (undo/redo/goto), ComfyUI-адаптер (fake HTTP-сервер), API-валидацию,
+  лимиты 413/422, path traversal, fallback LaMa, провайдеры инпейнтинга, окклюзии,
+  валидацию/упорядочивание quad, статистику (`shield|surround|mix`), пресеты, конкурентность
+  и изоляцию сессий, рестарт с SQLite, изоляцию владельцев, задачи/отмену/SSE, TTL и квоты,
+  `/readyz`.
+- E2E: `tests/e2e/editor.e2e.mjs` (Playwright/headless Chrome) — 49 проверок полного
+  сценария UI; зелёный локально и в CI-шаблоне.
 - `ruff check`, `ruff format --check`, `mypy server` (с плагином `pydantic.mypy`),
-  `node --check web/app.js`, ESLint 9 — без ошибок.
-- CI: `ci/github-actions-ci.yml` (backend + frontend + docker build/smoke);
+  `npm run check` (`node --check web/js/*.js`), ESLint 9 — без ошибок.
+- CI: `ci/github-actions-ci.yml` (backend + frontend + e2e + docker build/smoke);
   активируется переносом в `.github/workflows/ci.yml` токеном со scope `workflow`.
 - Проверено на RTX 3060 12 ГБ (не в CI): ComfyUI 0.32 (SDXL, SDXL-Inpaint, MAT),
   LaMa на GPU, кадр 12 Мп через API; методика, лицензии и рекомендации —
   [`docs/MODELS.md`](MODELS.md). Не проверялись локально: сборка Docker-образа
   (нет Docker CLI) и FLUX.1 Fill (non-commercial, адаптер не поддерживает FLUX-граф).
-- Что осталось за рамками M2 (этап 3+): реальная аутентификация (вместо `X-Owner`),
-  восстановление активной задачи после перезагрузки страницы, e2e Playwright,
-  провайдеры инпейнтинга и защитные маски.
+- Осталось за рамками M4: реальная аутентификация (вместо `X-Owner`, этап 5),
+  4.8 — пользовательские тесты на 10–15 реальных фото с монтажёрами, опциональная
+  4.3 — автопоиск щита.
 
 ---
 

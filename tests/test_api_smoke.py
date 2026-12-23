@@ -93,7 +93,9 @@ def test_healthz_caps_and_static(client: TestClient) -> None:
     assert "fonts.css" in html
     assert "fonts.googleapis.com" not in html and "fonts.gstatic.com" not in html
     assert client.get("/fonts.css").status_code == 200
-    assert client.get("/app.js").status_code == 200
+    assert client.get("/js/main.js").status_code == 200
+    assert client.get("/js/state.js").status_code == 200
+    assert "js/main.js" in html
 
 
 # --------------------------------------------------------------------------- #

@@ -5,7 +5,7 @@ export default [
     files: ["web/**/*.js"],
     languageOptions: {
       ecmaVersion: 2022,
-      sourceType: "script",
+      sourceType: "module",
       globals: { ...globals.browser },
     },
     rules: {
@@ -25,7 +25,7 @@ export default [
     },
   },
   {
-    files: ["eslint.config.mjs"],
+    files: ["tests/e2e/**/*.js", "eslint.config.mjs"],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: "module",

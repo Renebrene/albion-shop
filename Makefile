@@ -5,13 +5,14 @@ PIP := $(VENV)/bin/pip
 RUFF := $(VENV)/bin/ruff
 MYPY := $(VENV)/bin/mypy
 
-.PHONY: help venv install run test lint web-lint typecheck fmt bench up down logs clean
+.PHONY: help venv install run test lint web-lint e2e typecheck fmt bench up down logs clean
 
 help:
 	@echo "make install   — создать .venv, поставить Python/JS зависимости"
 	@echo "make run       — запустить сервер на 127.0.0.1:8000"
 	@echo "make test      — pytest с покрытием"
 	@echo "make lint      — ruff (check + format --check) + mypy + web-lint"
+	@echo "make e2e       — Playwright e2e: временный FastAPI (OpenCV) + headless Chrome"
 	@echo "make fmt       — автоисправления ruff"
 	@echo "make bench     — бенчмарк compose 4096x2731 (время и пик RSS)"
 	@echo "make up/down   — docker compose up -d --build / down"
@@ -37,8 +38,11 @@ lint:
 	$(MAKE) web-lint
 
 web-lint:
-	node --check web/app.js
+	npm run -s check
 	npm run -s lint
+
+e2e:
+	npm run -s e2e
 
 typecheck:
 	$(MYPY) server
