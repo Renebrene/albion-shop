@@ -132,6 +132,25 @@ def test_save_upload_rejects_unsupported_formats(tmp_path: Path, raw: bytes) -> 
         pipeline.save_upload(raw, tmp_path / "bad.png")
 
 
+def test_save_upload_accepts_mpo_camera_jpeg(tmp_path: Path) -> None:
+    """MPO (многокадровый JPEG камер, встречается в базе фото) → основной кадр."""
+    img = Image.new("RGB", (32, 20), (30, 120, 200))
+    buf = io.BytesIO()
+    img.save(
+        buf,
+        format="MPO",
+        save_all=True,
+        append_images=[Image.new("RGB", (32, 20), (1, 2, 3))],
+    )
+    raw = buf.getvalue()
+    assert Image.open(io.BytesIO(raw)).format == "MPO"
+    size = pipeline.save_upload(raw, tmp_path / "CAMERA.JPG")
+    assert size == (32, 20)
+    arr = pipeline.imread(tmp_path / "CAMERA.JPG")
+    assert arr.shape[:2] == (20, 32)
+    assert np.abs(arr[5, 5].astype(int) - np.array([200, 120, 30])).max() <= 3
+
+
 def test_load_image_bgr_reads_webp() -> None:
     raw = make_image_bytes(20, 10, (10, 20, 30), fmt="WEBP", lossless=True)
     arr = pipeline.load_image_bgr(raw)

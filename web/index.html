@@ -133,7 +133,7 @@
       <ol>
         <li><b>Фото щита</b> — перетащите, выберите файл или <b>Ctrl+V</b>.</li>
         <li><b>Удалите лишнее</b> — закрасьте ветки/провода и нажмите «Убрать объекты»; кисть «Защитить» (P) бережёт пиксели.</li>
-        <li><b>Замена</b> — загрузите новую рекламу, потяните 4 угла щита (или выберите угол 1–4 и двигайте стрелками). Кисть «Оставить поверх» (O) вернёт провода поверх щита.</li>
+        <li><b>Замена</b> — загрузите новую рекламу, нажмите «Найти щит» или потяните 4 угла щита (или выберите угол 1–4 и двигайте стрелками). Кисть «Оставить поверх» (O) вернёт провода поверх щита.</li>
         <li><b>Цвет и экспорт</b> — подберите свет/цвет и скачайте PNG или JPEG; «до/после» сравнивает с исходником или очищенным фото.</li>
       </ol>
     </section>
@@ -201,6 +201,7 @@
           <span>Фото для вставки на щит<br><small>клик или перетащите</small></span>
         </div>
       </div>
+      <button class="btn ghost wide" id="btnQuadAuto" type="button" disabled title="Автопоиск щита: ONNX-модель YOLO-World или контурный детектор; найденный четырёхугольник можно подвинуть вручную">Найти щит</button>
       <div class="row">
         <button class="btn ghost" id="btnReplPick">Выбрать файл</button>
         <button class="btn ghost" id="btnQuadReset" disabled>Сбросить углы</button>
@@ -272,8 +273,8 @@
   </div>
 </div>
 
-<input type="file" id="fileSource" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden>
-<input type="file" id="fileRepl" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden>
+<input type="file" id="fileSource" accept="image/jpeg,image/png,image/webp,image/mpo,.jpg,.jpeg,.png,.webp,.mpo" hidden>
+<input type="file" id="fileRepl" accept="image/jpeg,image/png,image/webp,image/mpo,.jpg,.jpeg,.png,.webp,.mpo" hidden>
 <script type="module" src="js/main.js"></script>
 </body>
 </html>

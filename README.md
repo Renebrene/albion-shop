@@ -3,22 +3,24 @@
 Веб-инструмент для фотомонтажа рекламных щитов:
 
 1. **Удаление лишних объектов** (ветки, провода и т. п.) по маске — LaMa / OpenCV — или по текстовому промту через ComfyUI. Есть история очистки с Undo/Redo.
-2. **Замена картинки на щите** — вставка нового изображения по 4 углам (гомография OpenCV) с живой подгонкой цвета, освещения, зерна и растушёвки.
+2. **Замена картинки на щите** — вставка нового изображения по 4 углам (гомография OpenCV) с живой подгонкой цвета, освещения, зерна и растушёвки. **Автопоиск щита** кнопкой «Найти щит» (YOLO-World ONNX на CPU + контурный fallback) с ручной доводкой углов.
 3. **Сравнение «до/после» и экспорт** результата в полном разрешении (PNG/JPEG) по актуальной спецификации `{base, quad, params, fmt}`.
 
 > **Статус:** завершены **этапы 0–3** (M0, M1 «Надёжный MVP», M2 «Работа не теряется»,
-> M3 «Чистое удаление») и задачи **этапа 4** 4.1, 4.2, 4.4–4.7 (M4 «Точный монтаж»).
-> Осталось: 4.8 — пользовательские тесты на реальных фото (нужны монтажёры) и
-> опциональная 4.3 — автопоиск щита. Дорожная карта —
+> M3 «Чистое удаление») и задачи **этапа 4** 4.1–4.7 (M4 «Точный монтаж», включая
+> автопоиск щита 4.3 и e2e Playwright). Осталось: 4.8 — пользовательские тесты на
+> реальных фото (нужны монтажёры). Дорожная карта —
 > [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md).
+> Сервер на рабочей машине поднят как systemd user-сервис `albion-shop.service`
+> на порту **8015** (см. [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) §8).
 
 ## Документация проекта
 
 | Документ | Что внутри |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Актуальная архитектура (модули, API v1, многоклиентность, конкурентность, фронтенд) + разбор базовой версии v0.1 |
-| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Развёртывание: Docker CPU/GPU, настройки, LAN, обновление, ограничения |
-| [`docs/MODELS.md`](docs/MODELS.md) | Движки удаления (OpenCV/LaMa/ComfyUI), замеры на RTX 3060, лицензии весов |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Развёртывание: Docker CPU/GPU, настройки, LAN, обновление, локальный systemd-сервис (порт 8015), ограничения |
+| [`docs/MODELS.md`](docs/MODELS.md) | Движки удаления (OpenCV/LaMa/ComfyUI), автопоиск щита (YOLO-World ONNX vs photobase, LaMa на кропах), замеры на RTX 3060, лицензии весов |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Пошаговый план до продакшена, статусы этапов 0–4, требования multi-client |
 | [`docs/REVIEW.md`](docs/REVIEW.md) | Рекомендации и находки ревью v0.1 (F-01…F-22) с приоритетами |
 
@@ -30,7 +32,8 @@
 - **GPU-очередь:** LaMa и ComfyUI делят один GPU-слот (`STUDIO_GPU_CONCURRENCY`, по умолчанию 1). Если видеокарта занята, новая задача получает статус «в очереди: ждёт GPU» (и позицию в очереди) вместо параллельного запуска.
 - **TTL и квоты:** `STUDIO_TTL_DRAFTS_DAYS`, `STUDIO_TTL_PINNED_DAYS`, `STUDIO_MAX_GB`, закрепление сессии; фоновая очистка при старте и раз в час, `GET /system/storage`, `POST /system/cleanup`; при переполнении загрузка получает 507.
 - **Наблюдаемость:** JSON-логи с `request_id` (`X-Request-ID`), `owner`, `sid`, `job_id`, таймингами; `GET /readyz` (БД + диск + последний статус ComfyUI); OpenAPI по `STUDIO_ENABLE_DOCS`.
-- **Безопасные загрузки:** только JPG/PNG/WebP, проверка лимита пикселей до декодирования, EXIF-ориентация, альфа на белом фоне, лимит размера по `Content-Length` и потоково (413), понятные 422 на битые файлы/JSON/маски/quad.
+- **Безопасные загрузки:** JPG/MPO (многокадровый JPEG камер — берётся основной кадр), PNG, WebP; проверка лимита пикселей до декодирования, EXIF-ориентация, альфа на белом фоне, лимит размера по `Content-Length` и потоково (413), понятные 422 на битые файлы/JSON/маски/quad.
+- **Автопоиск щита (4.3):** кнопка «Найти щит» (`POST /api/v1/s/{sid}/detect-shield`) — YOLO-World v2 в ONNX через `cv2.dnn` (CPU, без torch/ultralytics в рантайме) + уточнение четырёхугольника по LSD-сторонам + контурный `classic`-fallback; до 3 кандидатов с перебором повторным нажатием, ручная доводка углов, найденный quad не сбрасывается при загрузке замены. На 100 val-фото `billboard_v1`: 100/100 найдено, mean IoU 0.929, median 168.5 мс (CPU); на 30 случайных фото новой базы — 26/30. Веса ONNX (~47.8 МиБ, AGPL-3.0) в git не хранятся: `scripts/export_detector.py`; без модели — `classic`. Сравнение с `albion-photobase` и замеры LaMa на кропах — [`docs/MODELS.md`](docs/MODELS.md) §7.
 - **Окклюзии поверх щита:** кисть «Оставить поверх» (`O`) на результате: провода/ветки перед щитом не закрашиваются новой рекламой (маска передаётся в compose/export как `occluder`).
 - **Защитная маска:** третья кисть «Защитить» — пиксели под ней не меняются при удалении (и для OpenCV/LaMa, и для ComfyUI); маска растеризуется в нативном разрешении исходника.
 - **История очистки:** шаги `history/step_XXXX.png` + `history.json`, Undo/Redo и переход к любому шагу таймлайна (`POST .../history/goto`); новый инпейнт после отмены отбрасывает redo-ветку; глубина ограничена `STUDIO_HISTORY_LIMIT`. Пресеты параметров композита сохраняются в сессии (`presets` в SQLite, миграция схемы v2).
@@ -53,7 +56,8 @@ albion-shop/
 │   ├── maintenance.py       # диск: учёт, TTL, квота, очистка
 │   ├── logging_setup.py     # JSON-логи + контекст request_id/owner/sid/job_id
 │   ├── history.py           # история очистки: apply/undo/redo, атомарные файлы
-│   ├── pipeline.py          # загрузка/валидация, inpaint (LaMa/OpenCV), compose
+│   ├── pipeline.py          # загрузка/валидация (JPEG/MPO/PNG/WebP), inpaint (LaMa/OpenCV), compose
+│   ├── detect.py            # автопоиск щита: YOLO-World ONNX (cv2.dnn), refine LSD, classic fallback
 │   ├── providers.py         # реестр движков удаления (InpaintProvider: opencv/lama)
 │   ├── workflows.py         # реестр воркфлоу-шаблонов ComfyUI (server/workflows/*.json)
 │   ├── comfy.py             # HTTP-клиент ComfyUI (уникальные имена, семафор)
@@ -72,6 +76,11 @@ albion-shop/
 ├── scripts/bench_compose.py # бенчмарк 4096×2731: время и пик RSS
 ├── scripts/check_models.py  # проверка качества удаления на GPU/ComfyUI (этап 3.7)
 ├── scripts/download_models.py # загрузка весов LaMa (с докачкой)
+├── scripts/export_detector.py # экспорт YOLO-World v2 → ONNX (в окружении с ultralytics)
+├── scripts/eval_detector.py # метрики/скорость детектора щита на val/каталоге фото
+├── scripts/bench_lama_crops.py # замер LaMa на GT-кропах щитов (CUDA/CPU)
+├── deploy/albion-shop.service # systemd user-юнит локального сервера (порт 8015)
+├── models/                  # ONNX-веса детектора (gitignored; ~47.8 МиБ)
 ├── docs/                    # архитектура, деплой, план, ревью, модели (MODELS.md)
 ├── pyproject.toml           # ruff, mypy, pytest, coverage
 ├── Makefile                 # install/run/test/lint/fmt/bench/up/down
@@ -106,6 +115,20 @@ uvicorn server.main:app --host 127.0.0.1 --port 8000
 `python scripts/download_models.py` (с докачкой, ~200 МБ). Без LaMa автоматически
 используется OpenCV.
 
+Для автопоиска щита нужна ONNX-модель (в git не входит). Экспорт в окружении с
+`ultralytics` (например, из соседнего проекта `albion-photobase`):
+
+```bash
+/home/alexice/projects/albion-photobase/.venv/bin/python scripts/export_detector.py \
+  --weights /home/alexice/projects/albion-photobase/data/models/yolov8s-worldv2.pt
+# → models/billboard-yolov8s-worldv2.onnx (~47.8 МиБ, AGPL-3.0)
+```
+
+После этого `.env` с `STUDIO_SHIELD_MODEL=models/billboard-yolov8s-worldv2.onnx`
+(и `STUDIO_SHIELD_ENGINE=auto`) даёт активный `ml-onnx` в `/api/v1/caps`; без
+файла сервер автоматически использует контурный `classic`-детектор. Модель
+YOLO-World v2 распространяется по AGPL-3.0 (см. `docs/MODELS.md` §7).
+
 ## Docker
 
 ```bash
@@ -120,19 +143,21 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (109 тестов, ~90% строк)
+make test        # pytest с покрытием (123 теста)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
-make e2e         # Playwright e2e: временный FastAPI (OpenCV) + headless Chrome
+make e2e         # Playwright e2e: временный FastAPI (OpenCV/classic-детектор) + headless Chrome
 make fmt         # автоисправление ruff
 make bench       # scripts/bench_compose.py — время и пик RSS
 ```
 
-E2E сам поднимает временный сервер (OpenCV-инпейнт, без ComfyUI/GPU) и проходит
-сценарий «загрузка → маска/защита → инпейнт → замена → углы/клавиатура → параметры
-и пресеты → сравнение → экспорт → восстановление сессии → новая сессия». Нужен
-Python с `server/requirements-dev.txt` (можно задать `PYTHON=/путь/к/python`) и
-Chrome/Chromium (или `E2E_CHROME=/путь/к/chrome`); для проверки уже запущенного
-сервера — `E2E_BASE_URL=http://127.0.0.1:8000 npm run e2e`.
+E2E сам поднимает временный сервер (OpenCV-инпейнт, без ComfyUI/GPU; детектор
+щита принудительно `classic` без загрузки 50 МБ ONNX) и проходит сценарий
+«загрузка → маска/защита → инпейнт → замена → углы/клавиатура → параметры
+и пресеты → сравнение → экспорт → восстановление сессии → новая сессия →
+автопоиск щита» (53 проверки). Нужен Python с `server/requirements-dev.txt`
+(можно задать `PYTHON=/путь/к/python`) и Chrome/Chromium (или
+`E2E_CHROME=/путь/к/chrome`); для проверки уже запущенного сервера —
+`E2E_BASE_URL=http://127.0.0.1:8015 npm run e2e`.
 
 Готовый CI-воркфлоу лежит в `ci/github-actions-ci.yml` (ruff, mypy, pytest,
 ESLint, e2e, сборка Docker-образа со smoke-проверкой `/healthz`). GitHub принимает
@@ -149,11 +174,12 @@ ESLint, e2e, сборка Docker-образа со smoke-проверкой `/he
 |---|---|
 | `GET /healthz` | liveness: `{"ok": true}` |
 | `GET /readyz` | готовность: БД, запись на диск, последний статус ComfyUI |
-| `GET /api/v1/caps?force=0` | возможности: LaMa (пакет/веса), CUDA, ComfyUI, модель |
-| `POST /api/v1/s` | создать сессию (multipart `file` → `source.png`) |
+| `GET /api/v1/caps?force=0` | возможности: LaMa (пакет/веса), CUDA, ComfyUI, модель, `shield` (ML/classic) |
+| `POST /api/v1/s` | создать сессию (multipart `file`: JPEG/MPO/PNG/WebP → `source.png`) |
 | `GET /api/v1/sessions` | список своих сессий (файлы, quad, params, история) |
 | `GET /api/v1/s/{sid}` | полное состояние сессии (восстановление UI) |
 | `POST /api/v1/s/{sid}/repl` | загрузить замену (`replacement.png`) |
+| `POST /api/v1/s/{sid}/detect-shield` | автопоиск щита → `{found, quad, score, label, candidates, engine, ms, note}` |
 | `POST /api/v1/s/{sid}/inpaint` | удаление по маске `{mask, engine, dilate}` (синхронно) |
 | `POST /api/v1/s/{sid}/inpaint-prompt` | генерация ComfyUI `{prompt, mask?, steps, denoise, seed, dilate}` (синхронно) |
 | `POST /api/v1/s/{sid}/jobs/inpaint`, `.../jobs/inpaint-prompt` | те же операции как фоновые задачи: `202 {job_id}` |
@@ -192,6 +218,10 @@ ESLint, e2e, сборка Docker-образа со smoke-проверкой `/he
 | `STUDIO_INPAINT_CONCURRENCY` | `2` | одновременных операций удаления |
 | `STUDIO_COMFY_CONCURRENCY` | `1` | одновременных генераций ComfyUI |
 | `STUDIO_GPU_CONCURRENCY` | `1` | единый GPU-слот для LaMa и ComfyUI; остальные задачи ждут в очереди |
+| `STUDIO_SHIELD_MODEL` | `models/billboard-yolov8s-worldv2.onnx` | путь к ONNX-модели детектора (относительно корня проекта) |
+| `STUDIO_SHIELD_ENGINE` | `auto` | `auto` (ML при наличии файла, иначе classic) / `ml` (503 без модели) / `classic` |
+| `STUDIO_SHIELD_CONF` | `0.4` | порог уверенности YOLO-World (0.05…0.95) |
+| `STUDIO_SHIELD_CONCURRENCY` | `2` | одновременных HTTP-запросов автопоиска (ONNX-инференс сериализуется) |
 | `STUDIO_DEFAULT_OWNER` | `local` | владелец сессий до этапа 2 |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | адрес ComfyUI |
 | `COMFYUI_CHECKPOINT` | пусто (рекомендованный шаблоном или первый) | явное имя модели ComfyUI |
@@ -216,6 +246,14 @@ ESLint, e2e, сборка Docker-образа со smoke-проверкой `/he
 - Веса LaMa (~200 МБ) скачиваются при первом инпейнте в `~/.cache/torch/hub/checkpoints/big-lama.pt`
   (в GPU-контейнере — volume `lama-cache`) или заранее: `python scripts/download_models.py`.
   Без LaMa автоматически работает OpenCV.
+- ONNX-детектор щита (~50 МБ) в репозиторий не коммитится и экспортируется
+  `scripts/export_detector.py` (лицензия YOLO-World — AGPL-3.0); без модели
+  сервер работает в `classic`-режиме. `classic` рассчитан на чистые сцены/синтетику,
+  для реальных фото нужен ONNX. Docker-образ без смонтированного `models/` тоже
+  использует `classic`.
+- Локальный рабочий сервер на хосте: systemd user-юнит `albion-shop.service`
+  (копия в `deploy/albion-shop.service`), `http://<host>:8015`, автозагрузка через
+  `systemctl --user enable` + linger; см. `docs/DEPLOYMENT.md` §8.
 - Режим промта требует запущенный ComfyUI с SD/SDXL-чекпойнтом; промт лучше писать
   на английском. Если нарисована маска — генерация идёт по ней, без маски кадр
   перерисовывается целиком. Для точного удаления по маске рекомендуется `LaMa`;

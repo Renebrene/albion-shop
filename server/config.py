@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -66,6 +67,15 @@ class Settings(BaseSettings):
     COMFYUI_WORKFLOWS_DIR: Path = ROOT / "server" / "workflows"
     COMFYUI_NEGATIVE: str = DEFAULT_NEGATIVE
     COMFYUI_TIMEOUT: float = Field(240.0, ge=5.0, le=3600.0)
+
+    # --- автопоиск щита (план 4.3) ---
+    # ONNX-модель YOLO-World (в git не хранится; см. scripts/export_detector.py).
+    STUDIO_SHIELD_MODEL: Path = ROOT / "models" / "billboard-yolov8s-worldv2.onnx"
+    # auto — ML при наличии модели, иначе классический контурный детектор.
+    STUDIO_SHIELD_ENGINE: Literal["auto", "ml", "classic"] = "auto"
+    STUDIO_SHIELD_CONF: float = Field(0.4, ge=0.05, le=0.95)
+    # Одновременных запросов автопоиска (инференс сериализуется внутри detect).
+    STUDIO_SHIELD_CONCURRENCY: int = Field(2, ge=1, le=8)
 
     # --- прочее ---
     STUDIO_ENABLE_DOCS: bool = False

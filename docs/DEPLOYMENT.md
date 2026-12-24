@@ -1,8 +1,10 @@
-# Развёртывание «Щит·Студии» (M2)
+# Развёртывание «Фотомонтаж» (M4)
 
-> Документ описывает развёртывание версии **M2** (после этапов 0–2).
+> Документ описывает развёртывание версии **M4** (после этапов 0–4: SQLite/задачи,
+> провайдеры инпейнтинга и ComfyUI, UX этапа 4, автопоиск щита 4.3).
 > Сервис пока **не имеет аутентификации**: по умолчанию он слушает только
-> `127.0.0.1` и не предназначен для публикации в интернет. Защищённый периметр
+> `127.0.0.1` (локальный systemd-запуск на хосте — `0.0.0.0:8015` для доверенной
+> LAN) и не предназначен для публикации в интернет. Защищённый периметр
 > (reverse proxy с TLS и аутентификацией) — этап 5; `X-Owner` разделяет клиентов,
 > но не заменяет аутентификацию.
 
@@ -22,6 +24,11 @@
   `sd_xl_base_1.0_inpainting_0.1.safetensors` в `ComfyUI/models/checkpoints` и
   задайте `COMFYUI_WORKFLOW=sdxl-inpaint`; адаптер сам выберет его из шаблона.
   Движки, лицензии и рекомендации — в [`MODELS.md`](MODELS.md).
+- Автопоиск щита (4.3): ONNX-модель `models/billboard-yolov8s-worldv2.onnx`
+  (~47.8 МиБ, AGPL-3.0) в git не хранится. Экспорт —
+  `scripts/export_detector.py` в окружении с `ultralytics` (например, venv
+  `albion-photobase`); без модели сервер использует контурный `classic`-fallback.
+  Подробности и метрики — [`MODELS.md`](MODELS.md) §7.
 
 ## 2. Docker Compose (рекомендуется)
 
@@ -140,12 +147,86 @@ uvicorn server.main:app --host 127.0.0.1 --port 8000
   Восстановление — вернуть volume и запустить сервис; записи БД без каталогов
   отбрасываются при старте.
 
-## 7. Ограничения M2
+## 7. Ограничения (M4)
 
 - Нет аутентификации: `X-Owner` разделяет клиентов, но не является границей
   безопасности; защищённый периметр — этап 5.
 - Владелец и список сессий проверяются на всех маршрутах, но заголовок можно подделать.
-- Активная задача после перезагрузки страницы продолжает выполняться на сервере,
-  однако UI её заново не подхватывает; отмена — кооперативная (ComfyUI `/interrupt`
-  не вызывается, чтобы не рвать общий GPU-слот).
+- Отмена задач кооперативная (ComfyUI `/interrupt` не вызывается, чтобы не рвать
+  общий GPU-слот); активная задача после перезагрузки страницы подхватывается
+  (`resumeActiveJob` в `web/js/jobs.js`).
 - Нет метрик Prometheus (этап 5).
+- Пользовательские тесты 4.8 на 10–15 реальных фото с монтажёрами ещё не проведены.
+- ONNX-детектор щита (YOLO-World, AGPL-3.0) требует отдельного экспорта весов;
+  на сложных городских фото возможны пропуски/лишние кандидаты (см. `MODELS.md` §7).
+
+## 8. Локальный запуск на хосте (systemd user, порт 8015)
+
+На рабочей машине сервис запущен как **systemd user** юнит `albion-shop.service`
+с автозагрузкой при старте системы (включён linger пользователя):
+
+```bash
+# 1. Окружение и веса
+cp .env.example .env          # STUDIO_TEMP, квоты, STUDIO_SHIELD_*, COMFYUI_URL
+# ONNX-модель детектора (в git не хранится):
+/home/alexice/projects/albion-photobase/.venv/bin/python scripts/export_detector.py
+# GPU-профиль LaMa (опционально; без него — OpenCV):
+uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cu130 \
+  torch==2.13.0 torchvision==0.28.0
+uv pip install --python .venv/bin/python --no-deps simple-lama-inpainting==0.1.2
+.venv/bin/python scripts/download_models.py
+
+# 2. Юнит (копия лежит в deploy/albion-shop.service)
+mkdir -p ~/.config/systemd/user
+cp deploy/albion-shop.service ~/.config/systemd/user/albion-shop.service
+
+# 3. Автозагрузка и запуск
+sudo loginctl enable-linger "$USER"     # user-менеджер стартует при загрузке ОС
+systemctl --user daemon-reload
+systemctl --user enable --now albion-shop.service
+systemctl --user status albion-shop.service --no-pager -l
+curl -fsS http://127.0.0.1:8015/healthz
+curl -fsS http://127.0.0.1:8015/api/v1/caps   # shield.active, lama, cuda
+
+# 4. Логи и проверка автозагрузки
+journalctl --user -u albion-shop.service -f
+systemctl --user is-enabled albion-shop.service
+systemctl --user restart albion-shop.service && curl -fsS http://127.0.0.1:8015/healthz
+```
+
+Содержимое юнита (`deploy/albion-shop.service`):
+
+```ini
+[Unit]
+Description=Albion Shop — Фотомонтаж (FastAPI/uvicorn, порт 8015)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/alexice/projects/albion-shop
+EnvironmentFile=-/home/alexice/projects/albion-shop/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/alexice/projects/albion-shop/.venv/bin/python -m uvicorn server.main:app --host 0.0.0.0 --port 8015
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
+```
+
+Примечания:
+- `WorkingDirectory` важен: относительные пути `.env` (`STUDIO_TEMP=temp`,
+  `STUDIO_SHIELD_MODEL=models/...`) и `models/` разрешаются от корня проекта.
+- `0.0.0.0:8015` открывает сервис в локальной сети **без аутентификации**;
+  используйте только в доверенной сети или закройте reverse proxy с TLS/auth
+  (этап 5). Для доступа только с этой машины замените хост на `127.0.0.1`.
+- На хосте заняты 8000 (`albion-backend`), 8010 (`albion-photobase`), 8081
+  (портал), 8188 (ComfyUI); для «Фотомонтажа» выбран свободный **8015**.
+- Проверка реального сценария: `POST /api/v1/s` (в т.ч. MPO-фото камер из
+  `/media/alexice/TEST/новаябазафото`) → `POST /api/v1/s/{sid}/detect-shield` →
+  `repl` → `compose` → `export`; живые замеры — в `MODELS.md` §7.2.
+- Docker-образ без смонтированного `models/` работает с `classic`-детектором;
+  для ML внутри контейнера смонтируйте ONNX-файл и задайте `STUDIO_SHIELD_MODEL`.

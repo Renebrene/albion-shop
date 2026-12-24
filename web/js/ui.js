@@ -187,8 +187,10 @@ export function updateGates() {
   els.timelineTrack.querySelectorAll('.tl-step').forEach(b => { b.disabled = !idle; });
   els.btnCleanUndo.disabled = !(S.hist.canUndo && idle);
   els.btnCleanRedo.disabled = !(S.hist.canRedo && idle);
-  els.btnQuadReset.disabled = !S.hasRepl || !idle;
-  els.btnQuadOrder.disabled = !(S.hasRepl && S.quad && idle);
+  els.btnQuadReset.disabled = !S.hasRepl || !idle || S.detectBusy;
+  els.btnQuadOrder.disabled = !(S.hasRepl && S.quad && idle) || S.detectBusy;
+  els.btnQuadAuto.disabled = !S.sid || !idle || S.detectBusy;
+  els.btnQuadAuto.textContent = S.detectBusy ? 'Ищу щит…' : 'Найти щит';
   els.btnNew.disabled = !idle;
   els.btnSourcePick.disabled = !idle;
   els.btnReplPick.disabled = !idle;

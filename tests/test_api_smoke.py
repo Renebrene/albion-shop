@@ -167,6 +167,23 @@ def test_upload_rejects_bad_files_with_422(client: TestClient, settings: Setting
     assert list(settings.STUDIO_TEMP.iterdir()) == []
 
 
+def test_upload_accepts_uppercase_and_mpo_camera_files(client: TestClient) -> None:
+    """Реальная база фото: имена .JPG и MPO-контейнеры камер должны загружаться."""
+    mp = Image.new("RGB", (48, 32), (30, 120, 200))
+    buf = io.BytesIO()
+    mp.save(
+        buf,
+        format="MPO",
+        save_all=True,
+        append_images=[Image.new("RGB", (48, 32), (10, 20, 30))],
+    )
+    r = client.post("/api/v1/s", files={"file": ("СТАРЫЙ_КАДР.JPG", buf.getvalue(), "image/jpeg")})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert (j["width"], j["height"]) == (48, 32)
+    assert "/source.png" in j["url"]
+
+
 def test_upload_size_limits(client: TestClient, settings: Settings) -> None:
     # Чуть больше лимита: потоковое чтение в _read_upload → 413.
     raw = b"x" * (2 * 1024 * 1024 + 10)

@@ -23,3 +23,6 @@ node_modules/
 .DS_Store
 .idea/
 .vscode/
+
+# веса моделей (экспорт: scripts/export_detector.py; в git не хранятся)
+models/

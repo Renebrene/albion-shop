@@ -42,10 +42,13 @@ export const S = {
   steps: 24, busy: false, guides: true, compare: false, comparePos: .5, compareBase: 'source',
   activeCorner: 0, quadError: null,
   hoverCorner: -1, hoverInside: false,
+  // Автопоиск щита (4.3): найденный quad, флаг «оставить при загрузке замены»,
+  // кандидаты для перебора повторным нажатием и индикатор запроса.
+  quadAuto: false, detectBusy: false, quadCands: [], quadCandIdx: -1,
 };
 
 /** Возможности сервера (заполняются из GET /api/v1/caps). */
-export const CAPS = { lama: false, cuda: false, comfyui: false, comfyui_model: null };
+export const CAPS = { lama: false, cuda: false, comfyui: false, comfyui_model: null, shield: null };
 
 /** Загруженные изображения по слотам: source, cleaned, replacement, result. */
 export const IMG = {};
@@ -68,7 +71,7 @@ export const els = {};
   'rngBrush', 'valBrush', 'rngDilate', 'valDilate', 'rngMaskOp', 'valMaskOp', 'btnRunMask',
   'promptText', 'stepMinus', 'stepPlus', 'stepsVal', 'rngDenoise', 'valDenoise', 'seedInput', 'btnSeed',
   'btnRunPrompt', 'comfyHint', 'cleanHistory', 'btnCleanUndo', 'btnCleanRedo',
-  'replDrop', 'replThumb', 'replEmpty', 'btnReplPick', 'btnQuadReset', 'btnQuadOrder',
+  'replDrop', 'replThumb', 'replEmpty', 'btnReplPick', 'btnQuadReset', 'btnQuadOrder', 'btnQuadAuto',
   'gateHint', 'replGate', 'rngColor', 'valColor', 'rngLight', 'valLight', 'rngGrain', 'valGrain', 'rngBlur', 'valBlur',
   'rngFeather', 'valFeather', 'rngOpacity', 'valOpacity', 'statsSel', 'btnParamUndo', 'btnParamRedo', 'btnParamsReset',
   'presetSel', 'presetName', 'btnPresetSave', 'btnPresetApply', 'btnPresetDel',

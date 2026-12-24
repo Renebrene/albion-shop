@@ -86,6 +86,22 @@ function replacementPng() {
     40 + Math.round(x * 0.5), 60 + Math.round(y * 0.6), 170 - Math.round(x * 0.2),
   ]);
 }
+/** Синтетическое фото 900×600 с прямоугольным щитом (для автопоиска 4.3). */
+function billboardPng() {
+  return makePng(900, 600, (x, y) => {
+    if (x >= 174 && x <= 666 && y >= 74 && y <= 366 && !(x >= 180 && x <= 660 && y >= 80 && y <= 360)) {
+      return [25, 25, 25]; // рамка щита
+    }
+    if (x >= 180 && x <= 660 && y >= 80 && y <= 360) {
+      if (x >= 200 && x <= 350 && y >= 100 && y <= 190) return [190, 40, 40];
+      if (x >= 380 && x <= 630 && y >= 290) return [60, 130, 30];
+      if (x >= 380 && x <= 630 && ((y - 110) % 38) <= 20 && y >= 110 && y <= 270) return [60, 60, 60];
+      return [180, 220, 235];
+    }
+    if (y > 380) return [70, 80, 90];
+    return [Math.max(0, 150 - Math.round(y / 6)), Math.max(0, 180 - Math.round(y / 8)), Math.max(0, 210 - Math.round(y / 12))];
+  });
+}
 
 /* ─── запуск временного сервера ─── */
 async function freePort() {
@@ -117,6 +133,8 @@ async function startServer() {
       STUDIO_TEMP: tempDir,
       COMFYUI_URL: 'http://127.0.0.1:59999',
       STUDIO_GPU_CONCURRENCY: '1',
+      // E2E детерминированно проверяет контурный fallback без загрузки 50 МБ ONNX.
+      STUDIO_SHIELD_MODEL: join(ROOT, 'models', '.e2e-no-model.onnx'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -343,6 +361,22 @@ async function run(page, base) {
   ok(await page.isVisible('#dropzone'), 'новая сессия показывает dropzone');
   ok(await page.isHidden('#timeline'), 'новая сессия очищает таймлайн');
   ok(await page.evaluate(() => localStorage.getItem('studio.sid') === null), 'новая сессия очищает сохранённый sid');
+
+  /* 12. Автопоиск щита (4.3): quad до загрузки замены и его переиспользование */
+  await page.setInputFiles('#fileSource', { name: 'billboard.png', mimeType: 'image/png', buffer: billboardPng() });
+  await page.waitForFunction(() => document.getElementById('srcInfo').textContent.includes('900×600'), null, { timeout: 15000 });
+  await page.waitForFunction(() => !document.getElementById('btnQuadAuto').disabled, null, { timeout: 10000 });
+  ok((await page.locator('#btnQuadAuto').textContent()).includes('Найти щит'), 'кнопка «Найти щит» доступна после загрузки исходника');
+  await page.click('#btnQuadAuto');
+  await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast .tmsg')].some(el => el.textContent.includes('Щит найден')), null, { timeout: 15000 });
+  ok(await page.isEnabled('#btnQuadAuto'), 'автопоиск завершён и кнопка снова активна');
+  const autoCorner = await page.locator('#cornerInfo').textContent();
+  ok(autoCorner.includes('Угол 1') && /x (19|20)\.\d%/.test(autoCorner) && /y (13|14)\.\d%/.test(autoCorner), `найден quad щита: ${autoCorner}`);
+  await page.setInputFiles('#fileRepl', { name: 'repl.png', mimeType: 'image/png', buffer: replacementPng() });
+  await page.waitForFunction(() => document.getElementById('viewBadge').textContent === 'РЕЗУЛЬТАТ', null, { timeout: 20000 });
+  await page.waitForFunction(() => document.getElementById('busy').hidden, null, { timeout: 15000 });
+  const autoToasts = await page.locator('#toasts .toast .tmsg').allTextContents();
+  ok(autoToasts.some(t => t.includes('щит найден автоматически')), 'загрузка замены сохраняет найденный quad без сброса по центру');
 
   ok(errors.length === 0, 'нет ошибок консоли/страницы' + (errors.length ? ': ' + errors.join(' | ') : ''));
 }

@@ -13,7 +13,7 @@ import {
   drawBase, updateCursor, requestUi, flash, occluderDataURL,
 } from './canvas.js';
 import {
-  paintTrack, updateGates, setSlot, setView, clearQuadAlert, showQuadAlert, renderCornerInfo,
+  paintTrack, updateGates, setSlot, setView, setMode, clearQuadAlert, showQuadAlert, renderCornerInfo,
 } from './ui.js';
 
 /* ═══ параметры композита: история и пресеты ═══ */
@@ -120,6 +120,7 @@ export function initQuad() {
   let w = .62, h = w * ar;
   if (h > .7) { h = .7; w = h / ar; }
   S.quad = [[.5 - w / 2, .5 - h / 2], [.5 + w / 2, .5 - h / 2], [.5 + w / 2, .5 + h / 2], [.5 - w / 2, .5 + h / 2]];
+  S.quadAuto = false;
   S.activeCorner = 0;
   clearQuadAlert();
   renderCornerInfo();
@@ -281,6 +282,64 @@ export function initCompose() {
     scheduleCompose();
     toast('info', 'Углы сброшены по центру');
   });
+
+  /* ═══ автопоиск щита (4.3): предварительный quad с ручной доводкой ═══ */
+  const sameQuadPts = (a, b) => !!a && !!b && a.length === 4 && b.length === 4 &&
+    a.every((p, i) => Math.abs(p[0] - b[i][0]) < 1e-6 && Math.abs(p[1] - b[i][1]) < 1e-6);
+
+  function applyAutoCandidate(cands, idx) {
+    const c = cands[idx];
+    if (!c || !quadValid(c.quad)) return false;
+    S.quad = c.quad.map(p => [+p[0], +p[1]]);
+    S.quadAuto = true;
+    S.activeCorner = 0;
+    S.quadCands = cands;
+    S.quadCandIdx = idx;
+    clearQuadAlert();
+    if (S.mode !== 'shield') setMode('shield');
+    renderCornerInfo();
+    if (S.hasRepl) scheduleCompose();
+    else { updateGates(); requestUi(); }
+    return true;
+  }
+
+  els.btnQuadAuto.addEventListener('click', wrap(async () => {
+    if (!S.sid || S.busy || S.detectBusy) return;
+    // Повторное нажатие перебирает уже найденных кандидатов, пока пользователь
+    // не сдвинул углы вручную; после ручной правки — новый запрос к серверу.
+    const canCycle = S.quadCands.length > 1 && S.quadAuto &&
+      S.quadCandIdx >= 0 && S.quadCandIdx < S.quadCands.length - 1 &&
+      sameQuadPts(S.quad, S.quadCands[S.quadCandIdx].quad);
+    if (canCycle) {
+      const next = S.quadCandIdx + 1;
+      if (applyAutoCandidate(S.quadCands, next)) {
+        const c = S.quadCands[next];
+        toast('success', `Вариант ${next + 1} из ${S.quadCands.length} · ${(c.score * 100).toFixed(0)}%`);
+      }
+      return;
+    }
+    const epoch = S.epoch, sid = S.sid;
+    S.detectBusy = true; updateGates();
+    try {
+      const j = await api(`/api/v1/s/${sid}/detect-shield`, {}, 'POST');
+      if (epoch !== S.epoch || sid !== S.sid) return;
+      S.quadCands = Array.isArray(j.candidates) ? j.candidates : [];
+      S.quadCandIdx = -1;
+      if (!j.found || !j.quad || !quadValid(j.quad)) {
+        toast('warn', j.note || 'Щит не найден — поставьте углы вручную');
+        return;
+      }
+      if (!applyAutoCandidate(S.quadCands.length ? S.quadCands : [{ quad: j.quad, score: j.score }], 0)) {
+        toast('warn', 'Детектор вернул некорректные углы');
+        return;
+      }
+      const src = j.engine === 'ml-onnx' ? 'YOLO-World ONNX' : 'контурный детектор';
+      const more = S.quadCands.length > 1 ? ` · вариант 1 из ${S.quadCands.length} (нажмите ещё раз)` : '';
+      toast('success', `Щит найден: ${src} · ${j.ms} мс · ${(j.score * 100).toFixed(0)}%${more}`);
+    } finally {
+      if (epoch === S.epoch && sid === S.sid) { S.detectBusy = false; updateGates(); }
+    }
+  }));
   els.btnQuadOrder.addEventListener('click', () => {
     if (!S.quad || !S.hasRepl || S.busy) return;
     const ordered = orderQuad(S.quad);

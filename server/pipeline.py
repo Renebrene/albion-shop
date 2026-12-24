@@ -19,7 +19,8 @@ from PIL import Image, ImageOps
 MAX_SIDE = 4096
 LAMA_SIDE = 2048
 MAX_PIXELS = 60_000_000
-ALLOWED_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
+# MPO — многокадровый JPEG камер (Pillow отдаёт формат MPO); берём основной кадр.
+ALLOWED_FORMATS = frozenset({"JPEG", "MPO", "PNG", "WEBP"})
 MASK_MAX_BYTES = 30 * 1024 * 1024
 MASK_MAX_PIXELS = 60_000_000
 
@@ -82,7 +83,7 @@ def _prepare_image(raw: bytes, *, max_side: int, max_pixels: int) -> Image.Image
         src = Image.open(io.BytesIO(raw))
         fmt = (src.format or "").upper()
         if fmt not in ALLOWED_FORMATS:
-            raise ImageValidationError("Поддерживаются только JPG, PNG и WebP")
+            raise ImageValidationError("Поддерживаются только JPG/MPO, PNG и WebP")
         w, h = src.size
         if w < 1 or h < 1:
             raise ImageValidationError("Некорректный размер изображения")

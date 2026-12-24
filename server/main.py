@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from . import history, pipeline, providers, workflows
+from . import detect, history, pipeline, providers, workflows
 from .comfy import ComfyUI
 from .config import Settings
 from .jobs import JobContext, JobService
@@ -164,6 +164,7 @@ class AppServices:
     comfy: ComfyUI
     compose_sem: threading.BoundedSemaphore
     inpaint_sem: threading.BoundedSemaphore
+    detect_sem: threading.BoundedSemaphore
     comfy_ready: bool | None = None
 
 
@@ -355,6 +356,11 @@ def build_router(svc: AppServices) -> APIRouter:
             "workflow": svc.comfy.workflow.name,
             "workflows": workflows.describe(svc.comfy.workflows),
             "engines": providers.engines(),
+            "shield": detect.status(
+                settings.STUDIO_SHIELD_MODEL,
+                engine=settings.STUDIO_SHIELD_ENGINE,
+                conf=settings.STUDIO_SHIELD_CONF,
+            ),
         }
 
     @router.post("/s")
@@ -562,6 +568,42 @@ def build_router(svc: AppServices) -> APIRouter:
         sid: str, body: PromptBody, owner: str = Depends(owner_of)
     ) -> dict[str, Any]:
         return await run_prompt(store.get(sid, owner), body)
+
+    @router.post("/s/{sid}/detect-shield")
+    async def api_detect_shield(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
+        src = s.base_path()
+        if not src.is_file():
+            raise HTTPException(404, "Исходное фото сессии не найдено")
+
+        def run() -> dict[str, Any]:
+            img = pipeline.imread(src)
+            with svc.detect_sem:
+                return detect.detect_shield(
+                    img,
+                    model_path=settings.STUDIO_SHIELD_MODEL,
+                    engine=settings.STUDIO_SHIELD_ENGINE,
+                    conf=settings.STUDIO_SHIELD_CONF,
+                )
+
+        try:
+            res = await run_in_threadpool(run)
+        except detect.DetectorError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        cands = [
+            {"quad": c["quad"], "score": c["score"], "label": c["label"]} for c in res["candidates"]
+        ]
+        top = cands[0] if cands else None
+        return {
+            "found": top is not None,
+            "quad": top["quad"] if top else None,
+            "score": top["score"] if top else 0.0,
+            "label": top["label"] if top else None,
+            "candidates": cands,
+            "engine": res["engine"],
+            "ms": int(res["ms"]),
+            "note": res["note"],
+        }
 
     @router.post("/s/{sid}/compose")
     def api_compose(sid: str, body: ComposeBody, owner: str = Depends(owner_of)) -> dict[str, Any]:
@@ -913,6 +955,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         comfy=comfy,
         compose_sem=threading.BoundedSemaphore(settings.STUDIO_COMPOSE_CONCURRENCY),
         inpaint_sem=threading.BoundedSemaphore(settings.STUDIO_INPAINT_CONCURRENCY),
+        detect_sem=threading.BoundedSemaphore(settings.STUDIO_SHIELD_CONCURRENCY),
     )
 
     @asynccontextmanager

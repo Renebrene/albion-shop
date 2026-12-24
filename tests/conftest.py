@@ -86,6 +86,8 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "STUDIO_DEFAULT_OWNER": "local",
         "COMFYUI_URL": "http://127.0.0.1:9",
         "COMFYUI_TIMEOUT": 5.0,
+        # Тесты по умолчанию идут без ONNX-модели: контурный fallback.
+        "STUDIO_SHIELD_MODEL": tmp_path / "no-shield-model.onnx",
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)

@@ -11,7 +11,7 @@ import {
 } from './api.js';
 import { sizeCanvases, replayStrokes } from './canvas.js';
 import {
-  setView, setMode, setTool, setSlot, updateGates, setBusy, renderCornerInfo, rollSeed,
+  setView, setMode, setTool, setSlot, updateGates, setBusy, renderCornerInfo, clearQuadAlert, rollSeed,
 } from './ui.js';
 import {
   initQuad, scheduleCompose, cancelCompose, paintParamInputs, renderPresets, resetComposeState,
@@ -37,6 +37,7 @@ function resetState(full) {
   S.hist = { index: 0, total: 0, canUndo: false, canRedo: false, entries: [] };
   S.compare = false; S.compareBase = 'source'; S.hoverCorner = -1; S.hoverInside = false;
   S.activeCorner = 0; S.quadError = null;
+  S.quadAuto = false; S.detectBusy = false; S.quadCands = []; S.quadCandIdx = -1;
   els.quadAlert.hidden = true;
   resetComposeState();
   renderTimeline();
@@ -58,8 +59,8 @@ function resetState(full) {
 }
 
 /* ═══ загрузка файлов ═══ */
-const FILE_MIME = /^image\/(jpeg|png|webp)$/i;
-const FILE_EXT = /\.(jpe?g|png|webp)$/i;
+const FILE_MIME = /^image\/(jpeg|png|webp|mpo)$/i;
+const FILE_EXT = /\.(jpe?g|png|webp|mpo)$/i;
 function fileAllowed(f) {
   if (!f) return false;
   if (FILE_MIME.test(f.type || '')) return true;
@@ -109,9 +110,14 @@ const uploadRepl = wrap(async f => {
   if (seq !== uploadSeq || sid !== S.sid || epoch !== S.epoch) return;
   els.replThumb.src = j.url; els.replThumb.hidden = false; els.replEmpty.style.display = 'none';
   setSlot('replacement', j.url);
-  initQuad(); setMode('shield');
+  if (S.quadAuto && S.quad && quadValid(S.quad)) {
+    S.activeCorner = 0; clearQuadAlert(); renderCornerInfo();
+  } else initQuad();
+  setMode('shield');
   els.topProgress.style.width = '0';
-  toast('success', 'Фото замены загружено — тяните углы на щит');
+  toast('success', S.quadAuto
+    ? 'Фото замены загружено — щит найден автоматически, поправьте углы при необходимости'
+    : 'Фото замены загружено — тяните углы на щит');
   updateGates(); scheduleCompose();
 });
 
@@ -130,6 +136,12 @@ export const applyCaps = wrap(async (force) => {
   els.chipComfy.title = j.comfyui ? ('ComfyUI: ' + (j.comfyui_model || 'модель не найдена')) : ('Недоступен: ' + j.comfyui_url);
   els.engineSel.querySelector('option[value="lama"]').disabled = !j.lama;
   if (!j.lama && els.engineSel.value === 'lama') els.engineSel.value = 'opencv';
+  const det = j.shield || {};
+  els.btnQuadAuto.title = det.active === 'ml-onnx'
+    ? 'Автопоиск щита: YOLO-World ONNX (bbox + уточнение сторон); найденный quad можно подвинуть вручную'
+    : (det.engine === 'ml'
+      ? 'Автопоиск недоступен: ONNX-модель детектора не найдена'
+      : 'Автопоиск щита: контурный детектор (ONNX-модель не найдена); найденный quad можно подвинуть вручную');
   const hint = (parts) => {
     els.comfyHint.replaceChildren(...parts.map(p =>
       typeof p === 'string' ? document.createTextNode(p) : Object.assign(document.createElement(p.tag), { textContent: p.text })));
