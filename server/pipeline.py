@@ -6,6 +6,8 @@ import importlib.util
 import io
 import math
 import os
+import shutil
+import subprocess
 import threading
 import uuid
 from collections.abc import Mapping, Sequence
@@ -273,6 +275,49 @@ def cuda_ready() -> bool:
         except Exception:
             _CUDA_CACHE = False
     return _CUDA_CACHE
+
+
+def gpu_info() -> dict[str, Any]:
+    """Сведения о GPU для /metrics через nvidia-smi (без импорта torch/CUDA).
+
+    Намеренно не вызывает `cuda_ready()`/torch: scraping /metrics не должен
+    инициализировать CUDA-контекст и занимать VRAM. Без nvidia-smi — available=False.
+    Вызывать из threadpool (запускает короткий подпроцесс с таймаутом).
+    """
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return {"available": False}
+    cmd = [
+        smi,
+        "--query-gpu=name,memory.total,memory.used",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {"available": False}
+    if proc.returncode != 0:
+        return {"available": False}
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return {"available": False}
+    parts = [p.strip() for p in lines[0].split(",")]
+    if len(parts) < 3:
+        return {"available": False}
+    try:
+        total_mb = int(float(parts[1]))
+        used_mb = int(float(parts[2]))
+    except ValueError:
+        return {"available": False}
+    total = total_mb * 1024 * 1024
+    used = min(total, max(0, used_mb * 1024 * 1024))
+    return {
+        "available": True,
+        "name": parts[0],
+        "total_bytes": total,
+        "used_bytes": used,
+        "free_bytes": total - used,
+    }
 
 
 def composite_by_mask(

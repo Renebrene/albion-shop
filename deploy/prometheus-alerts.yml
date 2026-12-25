@@ -1,0 +1,104 @@
+# Prometheus-алерты «Фотомонтаж» (Albion Shop), этап 5.4.
+# Подключение: rule_files: [/путь/к/deploy/prometheus-alerts.yml]
+# Метрики отдаёт GET /metrics (см. docs/RUNBOOK.md §4).
+# На CPU-only хосте удалите/отключите AlbionShopGpuUnavailable.
+groups:
+  - name: albion-shop
+    rules:
+      - alert: AlbionShopDown
+        expr: up{job="albion-shop"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Albion Shop недоступен для scrape"
+          description: "Prometheus не может получить /metrics с {{ $labels.instance }} более 2 минут."
+
+      - alert: AlbionShopHttpErrorRateHigh
+        expr: |
+          sum(rate(studio_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(studio_http_requests_total[5m])), 1e-9) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Доля 5xx выше 5%"
+          description: "За 5 минут доля ответов 5xx = {{ $value | humanizePercentage }} (порог 5%). Смотрите request_id в journalctl."
+
+      - alert: AlbionShopHttpLatencyP95High
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(studio_http_request_duration_seconds_bucket[5m]))) > 2.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 HTTP-латентности выше 2.5 с"
+          description: "p95 = {{ $value | humanizeDuration }}. Проверьте очередь задач, память и GPU."
+
+      - alert: AlbionShopDiskUsageHigh
+        expr: studio_disk_used_ratio > 0.80
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ФС каталога сессий занята более чем на 80%"
+          description: "studio_disk_used_ratio = {{ $value | humanizePercentage }} на {{ $labels.instance }}."
+
+      - alert: AlbionShopDiskUsageCritical
+        expr: studio_disk_used_ratio > 0.90
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ФС каталога сессий занята более чем на 90%"
+          description: "Риск 507/ошибок записи; очистите сессии/старые бэкапы (RUNBOOK §6)."
+
+      - alert: AlbionShopStorageQuotaHigh
+        expr: |
+          studio_storage_max_bytes > 0
+            and studio_storage_bytes / studio_storage_max_bytes > 0.90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Квота каталога сессий заполнена более чем на 90%"
+          description: "Занято {{ $value | humanizePercentage }} квоты STUDIO_MAX_GB."
+
+      - alert: AlbionShopJobQueueBacklog
+        expr: sum(studio_jobs{status="queued"}) > 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Очередь задач больше 10"
+          description: "В очереди {{ $value }} задач дольше 15 минут — проверьте GPU-слот и ComfyUI."
+
+      - alert: AlbionShopComfyUIDown
+        expr: studio_comfyui_up == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ComfyUI недоступен"
+          description: "Последний опрос /caps показал ComfyUI недоступен; режим маски (OpenCV/LaMa) продолжает работать."
+
+      - alert: AlbionShopGpuUnavailable
+        expr: studio_gpu_available == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU недоступен (nvidia-smi / CUDA)"
+          description: "LaMa на GPU и ComfyUI работать не смогут. На CPU-only хосте отключите этот алерт."
+
+      - alert: AlbionShopGpuMemoryHigh
+        expr: |
+          studio_gpu_memory_total_bytes > 0
+            and studio_gpu_memory_used_bytes / studio_gpu_memory_total_bytes > 0.92
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Занято более 92% памяти GPU"
+          description: "Риск OOM на GPU; проверьте задачи LaMa/ComfyUI."

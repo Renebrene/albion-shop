@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     STUDIO_SHIELD_CONCURRENCY: int = Field(2, ge=1, le=8)
 
     # --- прочее ---
+    # Каталог резервных копий и сколько последних архивов хранить (этап 5.3).
+    STUDIO_BACKUP_DIR: Path = ROOT / "backups"
+    STUDIO_BACKUP_KEEP: int = Field(14, ge=1, le=365)
     STUDIO_ENABLE_DOCS: bool = False
     STUDIO_LOG_LEVEL: str = "INFO"
 

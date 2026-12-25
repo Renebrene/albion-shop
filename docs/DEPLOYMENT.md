@@ -1,12 +1,15 @@
 # Развёртывание «Фотомонтаж» (M4)
 
-> Документ описывает развёртывание версии **M4** (после этапов 0–4: SQLite/задачи,
-> провайдеры инпейнтинга и ComfyUI, UX этапа 4, автопоиск щита 4.3).
+> Документ описывает развёртывание версии **M4 + M5 (начало)**: после этапов 0–4
+> (SQLite/задачи, провайдеры инпейнтинга и ComfyUI, UX этапа 4, автопоиск щита 4.3)
+> и задач 5.3–5.4 (бэкап/восстановление и `/metrics` Prometheus).
 > Сервис пока **не имеет аутентификации**: по умолчанию он слушает только
 > `127.0.0.1` (локальный systemd-запуск на хосте — `0.0.0.0:8015` для доверенной
 > LAN) и не предназначен для публикации в интернет. Защищённый периметр
-> (reverse proxy с TLS и аутентификацией) — этап 5; `X-Owner` разделяет клиентов,
-> но не заменяет аутентификацию.
+> (reverse proxy с TLS и аутентификацией) — ещё не сделан (5.1); `X-Owner`
+> разделяет клиентов, но не заменяет аутентификацию.
+> Эксплуатация (логи, `/metrics`, алерты, бэкап/восстановление, инциденты) —
+> [`RUNBOOK.md`](RUNBOOK.md).
 
 ## 1. Что нужно
 
@@ -142,10 +145,18 @@ uvicorn server.main:app --host 127.0.0.1 --port 8000
 - Очистка: каталоги сессий удаляются по TTL/квоте (фоновая задача раз в час) или
   вручную через `POST /api/v1/system/cleanup`; не удаляйте каталоги у работающего
   сервиса руками.
-- Бэкап: копируйте volume `studio-temp` (каталоги сессий + `studio.db`; для
-  консистентности лучше остановить сервис) и `lama-cache` при офлайн-развёртывании.
-  Восстановление — вернуть volume и запустить сервис; записи БД без каталогов
-  отбрасываются при старте.
+- Метрики: `GET /metrics` (Prometheus text 0.0.4; HTTP-счётчики/латентность/ошибки,
+  очередь задач, сессии, память, диск, GPU через `nvidia-smi`) и `/readyz`;
+  scrape-конфиг, алерты (`deploy/prometheus-alerts.yml`) и запросы — `RUNBOOK.md` §4.
+- Бэкап (5.3): `scripts/backup.py` снимает online-снимок SQLite (`sqlite3.backup`,
+  без остановки и без `-wal/-shm`) и сессии в `studio-backup-<UTC>.tar.gz` с
+  `manifest.json` (размеры/sha256), ротацией (`STUDIO_BACKUP_KEEP=14`) и атомарной
+  записью; `scripts/restore.py` проверяет архив (`--verify-only`) и восстанавливает
+  в отдельный каталог (`--target DIR`; непустая цель — только с `--force`, старая
+  сохраняется как `<target>.bak-<UTC>`). Хранение — вне системного диска:
+  `STUDIO_BACKUP_DIR=/media/alexice/TEST/albion-shop-backups`. Полная процедура и
+  учения — `RUNBOOK.md` §5. Для Docker-развёртывания без скриптов можно копировать
+  volume `studio-temp` после остановки сервиса и `lama-cache` при офлайн-режиме.
 
 ## 7. Ограничения (M4)
 
@@ -155,7 +166,9 @@ uvicorn server.main:app --host 127.0.0.1 --port 8000
 - Отмена задач кооперативная (ComfyUI `/interrupt` не вызывается, чтобы не рвать
   общий GPU-слот); активная задача после перезагрузки страницы подхватывается
   (`resumeActiveJob` в `web/js/jobs.js`).
-- Нет метрик Prometheus (этап 5).
+- Метрики Prometheus (`/metrics`) и алерты сделаны (5.4), но нет защищённого
+  периметра (5.1), контейнерных lock-файлов/лимитов (5.2), нагрузочного теста (5.6)
+  и пилота (5.7).
 - Пользовательские тесты 4.8 на 10–15 реальных фото с монтажёрами ещё не проведены.
 - ONNX-детектор щита (YOLO-World, AGPL-3.0) требует отдельного экспорта весов;
   на сложных городских фото возможны пропуски/лишние кандидаты (см. `MODELS.md` §7).
@@ -192,6 +205,17 @@ curl -fsS http://127.0.0.1:8015/api/v1/caps   # shield.active, lama, cuda
 journalctl --user -u albion-shop.service -f
 systemctl --user is-enabled albion-shop.service
 systemctl --user restart albion-shop.service && curl -fsS http://127.0.0.1:8015/healthz
+curl -fsS http://127.0.0.1:8015/readyz
+curl -fsS http://127.0.0.1:8015/metrics | grep -E '^studio_|^process_'
+
+# 5. Ежедневный бэкап (03:30, Persistent=true; архивы на внешнем диске)
+#    ВНИМАНИЕ: имена albion-shop* — не пересекаются с чужими albion-backup.* (albion-files)
+cp deploy/albion-shop-backup.service deploy/albion-shop-backup.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now albion-shop-backup.timer
+systemctl --user start albion-shop-backup.service
+systemctl --user list-timers --all --no-pager | grep -i backup
+journalctl --user -u albion-shop-backup.service -n 20 --no-pager
 ```
 
 Содержимое юнита (`deploy/albion-shop.service`):
@@ -230,3 +254,14 @@ WantedBy=default.target
   `repl` → `compose` → `export`; живые замеры — в `MODELS.md` §7.2.
 - Docker-образ без смонтированного `models/` работает с `classic`-детектором;
   для ML внутри контейнера смонтируйте ONNX-файл и задайте `STUDIO_SHIELD_MODEL`.
+- `STUDIO_BACKUP_DIR` (в `.env`) указывает на внешний диск
+  `/media/alexice/TEST/albion-shop-backups`, `STUDIO_BACKUP_KEEP=14`; таймер
+  `albion-shop-backup.timer` (03:30, `Persistent=true`, случайный разброс 15 мин)
+  запускает `scripts/backup.py` из `.venv`. **Важно:** в `~/.config/systemd/user/`
+  уже есть юниты `albion-backup.*` (сервис `albion-files`), `scene-backup.*`,
+  `albion-monitoring-backup.*`, `albion-locator-backup.*` — наши файлы обязаны
+  называться `albion-shop-backup.*` и не перезаписывать их.
+- Внешний диск `/media/alexice/TEST` должен быть смонтирован до запуска таймера;
+  если его нет, бэкап упадёт с ошибкой в журнале `albion-shop-backup.service`
+  (проверка — `RUNBOOK.md` §5–6). Дополнительно синхронизируйте архивы на другой
+  носитель/сервер (см. `RUNBOOK.md` §5.1).

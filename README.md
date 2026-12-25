@@ -8,18 +8,22 @@
 
 > **Статус:** завершены **этапы 0–3** (M0, M1 «Надёжный MVP», M2 «Работа не теряется»,
 > M3 «Чистое удаление») и задачи **этапа 4** 4.1–4.7 (M4 «Точный монтаж», включая
-> автопоиск щита 4.3 и e2e Playwright). Осталось: 4.8 — пользовательские тесты на
-> реальных фото (нужны монтажёры). Дорожная карта —
-> [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md).
+> автопоиск щита 4.3 и e2e Playwright). Идёт **этап 5** (продакшен-эксплуатация):
+> сделаны 5.3 (бэкап/восстановление, таймер systemd) и 5.4 (`/metrics` Prometheus,
+> runbook). Осталось: 4.8 — пользовательские тесты на реальных фото (нужны
+> монтажёры), 5.1–5.2 (аутентификация/периметр, контейнеры), 5.6 (нагрузка),
+> 5.7 (пилот). Дорожная карта — [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md).
 > Сервер на рабочей машине поднят как systemd user-сервис `albion-shop.service`
-> на порту **8015** (см. [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) §8).
+> на порту **8015**, ежедневный бэкап — `albion-shop-backup.timer` (см.
+> [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) §8 и [`docs/RUNBOOK.md`](docs/RUNBOOK.md)).
 
 ## Документация проекта
 
 | Документ | Что внутри |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Актуальная архитектура (модули, API v1, многоклиентность, конкурентность, фронтенд) + разбор базовой версии v0.1 |
-| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Развёртывание: Docker CPU/GPU, настройки, LAN, обновление, локальный systemd-сервис (порт 8015), ограничения |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Развёртывание: Docker CPU/GPU, настройки, LAN, обновление, локальный systemd-сервис (порт 8015), бэкапы, ограничения |
+| [`docs/RUNBOOK.md`](docs/RUNBOOK.md) | Эксплуатация: рестарт/логи, `/metrics` и алерты Prometheus, бэкап/восстановление (учения), инциденты |
 | [`docs/MODELS.md`](docs/MODELS.md) | Движки удаления (OpenCV/LaMa/ComfyUI), автопоиск щита (YOLO-World ONNX vs photobase, LaMa на кропах), замеры на RTX 3060, лицензии весов |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Пошаговый план до продакшена, статусы этапов 0–4, требования multi-client |
 | [`docs/REVIEW.md`](docs/REVIEW.md) | Рекомендации и находки ревью v0.1 (F-01…F-22) с приоритетами |
@@ -31,7 +35,8 @@
 - **Задачи с прогрессом:** `POST .../jobs/inpaint` и `.../jobs/inpaint-prompt` → `202 {job_id}`, статус/прогресс/стадия, отмена, SSE-события; в UI — прогресс и кнопка «Отменить». Задачи переживают рестарт как «прервано» и не смешиваются между сессиями.
 - **GPU-очередь:** LaMa и ComfyUI делят один GPU-слот (`STUDIO_GPU_CONCURRENCY`, по умолчанию 1). Если видеокарта занята, новая задача получает статус «в очереди: ждёт GPU» (и позицию в очереди) вместо параллельного запуска.
 - **TTL и квоты:** `STUDIO_TTL_DRAFTS_DAYS`, `STUDIO_TTL_PINNED_DAYS`, `STUDIO_MAX_GB`, закрепление сессии; фоновая очистка при старте и раз в час, `GET /system/storage`, `POST /system/cleanup`; при переполнении загрузка получает 507.
-- **Наблюдаемость:** JSON-логи с `request_id` (`X-Request-ID`), `owner`, `sid`, `job_id`, таймингами; `GET /readyz` (БД + диск + последний статус ComfyUI); OpenAPI по `STUDIO_ENABLE_DOCS`.
+- **Наблюдаемость:** JSON-логи с `request_id` (`X-Request-ID`), `owner`, `sid`, `job_id`, таймингами; `GET /readyz` (БД + диск + последний статус ComfyUI); `GET /metrics` в формате Prometheus (HTTP-запросы/ошибки/латентность по шаблонам маршрутов без `sid`, очередь задач, сессии, память, диск, GPU через `nvidia-smi` без инициализации CUDA); OpenAPI по `STUDIO_ENABLE_DOCS`.
+- **Бэкап и восстановление (5.3):** `scripts/backup.py` снимает согласованный снимок SQLite (online backup API) и сессии в `studio-backup-<UTC>.tar.gz` с `manifest.json` (размеры и sha256), ротирует архивы (`STUDIO_BACKUP_KEEP`, по умолчанию 14) и пишется атомарно; `scripts/restore.py` проверяет sha256/размеры, `PRAGMA integrity_check`, запрещает path traversal/ссылки/лишние файлы, непустую цель меняет только с `--force` (старая сохраняется как `.bak-*`). На хосте работает ежедневный `albion-shop-backup.timer` (03:30, `Persistent=true`, архивы на внешнем диске). Проверка и восстановление — `docs/RUNBOOK.md`.
 - **Безопасные загрузки:** JPG/MPO (многокадровый JPEG камер — берётся основной кадр), PNG, WebP; проверка лимита пикселей до декодирования, EXIF-ориентация, альфа на белом фоне, лимит размера по `Content-Length` и потоково (413), понятные 422 на битые файлы/JSON/маски/quad.
 - **Автопоиск щита (4.3):** кнопка «Найти щит» (`POST /api/v1/s/{sid}/detect-shield`) — YOLO-World v2 в ONNX через `cv2.dnn` (CPU, без torch/ultralytics в рантайме) + уточнение четырёхугольника по LSD-сторонам + контурный `classic`-fallback; до 3 кандидатов с перебором повторным нажатием, ручная доводка углов, найденный quad не сбрасывается при загрузке замены. На 100 val-фото `billboard_v1`: 100/100 найдено, mean IoU 0.929, median 168.5 мс (CPU); на 30 случайных фото новой базы — 26/30. Веса ONNX (~47.8 МиБ, AGPL-3.0) в git не хранятся: `scripts/export_detector.py`; без модели — `classic`. Сравнение с `albion-photobase` и замеры LaMa на кропах — [`docs/MODELS.md`](docs/MODELS.md) §7.
 - **Окклюзии поверх щита:** кисть «Оставить поверх» (`O`) на результате: провода/ветки перед щитом не закрашиваются новой рекламой (маска передаётся в compose/export как `occluder`).
@@ -55,6 +60,7 @@ albion-shop/
 │   ├── jobs.py              # фоновые задачи: прогресс, отмена, семафоры по видам
 │   ├── maintenance.py       # диск: учёт, TTL, квота, очистка
 │   ├── logging_setup.py     # JSON-логи + контекст request_id/owner/sid/job_id
+│   ├── metrics.py           # лёгкие Prometheus-метрики (counters/histogram/in-flight)
 │   ├── history.py           # история очистки: apply/undo/redo, атомарные файлы
 │   ├── pipeline.py          # загрузка/валидация (JPEG/MPO/PNG/WebP), inpaint (LaMa/OpenCV), compose
 │   ├── detect.py            # автопоиск щита: YOLO-World ONNX (cv2.dnn), refine LSD, classic fallback
@@ -79,7 +85,10 @@ albion-shop/
 ├── scripts/export_detector.py # экспорт YOLO-World v2 → ONNX (в окружении с ultralytics)
 ├── scripts/eval_detector.py # метрики/скорость детектора щита на val/каталоге фото
 ├── scripts/bench_lama_crops.py # замер LaMa на GT-кропах щитов (CUDA/CPU)
-├── deploy/albion-shop.service # systemd user-юнит локального сервера (порт 8015)
+├── scripts/backup.py        # бэкап SQLite (online snapshot)+сессий в tar.gz с манифестом/ротацией
+├── scripts/restore.py       # проверка и восстановление архива (integrity_check, sha256, --force)
+├── deploy/albion-shop.service       # systemd user-юнит локального сервера (порт 8015)
+├── deploy/albion-shop-backup.service/.timer # ежедневный бэкап (03:30, systemd user timer)
 ├── models/                  # ONNX-веса детектора (gitignored; ~47.8 МиБ)
 ├── docs/                    # архитектура, деплой, план, ревью, модели (MODELS.md)
 ├── pyproject.toml           # ruff, mypy, pytest, coverage
@@ -143,7 +152,7 @@ docker compose ps                                                         # STAT
 ## Проверки и бенчмарк
 
 ```bash
-make test        # pytest с покрытием (123 теста)
+make test        # pytest с покрытием (131 тест)
 make lint        # ruff check + format --check, mypy server, node --check, ESLint
 make e2e         # Playwright e2e: временный FastAPI (OpenCV/classic-детектор) + headless Chrome
 make fmt         # автоисправление ruff
@@ -174,6 +183,7 @@ ESLint, e2e, сборка Docker-образа со smoke-проверкой `/he
 |---|---|
 | `GET /healthz` | liveness: `{"ok": true}` |
 | `GET /readyz` | готовность: БД, запись на диск, последний статус ComfyUI |
+| `GET /metrics` | Prometheus text 0.0.4: HTTP-счётчики/латентность/ошибки, очередь задач, сессии, память, диск, GPU |
 | `GET /api/v1/caps?force=0` | возможности: LaMa (пакет/веса), CUDA, ComfyUI, модель, `shield` (ML/classic) |
 | `POST /api/v1/s` | создать сессию (multipart `file`: JPEG/MPO/PNG/WebP → `source.png`) |
 | `GET /api/v1/sessions` | список своих сессий (файлы, quad, params, история) |
@@ -222,7 +232,9 @@ ESLint, e2e, сборка Docker-образа со smoke-проверкой `/he
 | `STUDIO_SHIELD_ENGINE` | `auto` | `auto` (ML при наличии файла, иначе classic) / `ml` (503 без модели) / `classic` |
 | `STUDIO_SHIELD_CONF` | `0.4` | порог уверенности YOLO-World (0.05…0.95) |
 | `STUDIO_SHIELD_CONCURRENCY` | `2` | одновременных HTTP-запросов автопоиска (ONNX-инференс сериализуется) |
-| `STUDIO_DEFAULT_OWNER` | `local` | владелец сессий до этапа 2 |
+| `STUDIO_DEFAULT_OWNER` | `local` | владелец сессий до появления аутентификации |
+| `STUDIO_BACKUP_DIR` | `./backups` | каталог архивов `studio-backup-*.tar.gz` (вне `STUDIO_TEMP`; на хосте — внешний диск) |
+| `STUDIO_BACKUP_KEEP` | `14` | сколько последних архивов хранить при ротации (1…365) |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | адрес ComfyUI |
 | `COMFYUI_CHECKPOINT` | пусто (рекомендованный шаблоном или первый) | явное имя модели ComfyUI |
 | `COMFYUI_WORKFLOW` | `default` | шаблон воркфлоу (`default`, `sdxl-inpaint`; FLUX не поддерживается — см. `docs/MODELS.md`) |
@@ -253,7 +265,10 @@ ESLint, e2e, сборка Docker-образа со smoke-проверкой `/he
   использует `classic`.
 - Локальный рабочий сервер на хосте: systemd user-юнит `albion-shop.service`
   (копия в `deploy/albion-shop.service`), `http://<host>:8015`, автозагрузка через
-  `systemctl --user enable` + linger; см. `docs/DEPLOYMENT.md` §8.
+  `systemctl --user enable` + linger; ежедневный бэкап — `albion-shop-backup.timer`
+  (копии в `deploy/albion-shop-backup.service/.timer`), архивы в
+  `/media/alexice/TEST/albion-shop-backups`; см. `docs/DEPLOYMENT.md` §8 и
+  `docs/RUNBOOK.md`.
 - Режим промта требует запущенный ComfyUI с SD/SDXL-чекпойнтом; промт лучше писать
   на английском. Если нарисована маска — генерация идёт по ней, без маски кадр
   перерисовывается целиком. Для точного удаления по маске рекомендуется `LaMa`;

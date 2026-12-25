@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -47,6 +48,7 @@ from .logging_setup import (
     sid_var,
 )
 from .maintenance import StorageManager
+from .metrics import Metrics, gauge, gauge_family, process_rss_bytes
 from .sessions import Session, SessionStore
 from .storage import Storage
 
@@ -165,6 +167,7 @@ class AppServices:
     compose_sem: threading.BoundedSemaphore
     inpaint_sem: threading.BoundedSemaphore
     detect_sem: threading.BoundedSemaphore
+    metrics: Metrics
     comfy_ready: bool | None = None
 
 
@@ -219,6 +222,42 @@ def resolve_owner(request: Request, settings: Settings) -> str:
     if raw and OWNER_RE.match(raw):
         return raw
     return settings.STUDIO_DEFAULT_OWNER
+
+
+_ROUTE_S = re.compile(r"^(/api(?:/v1)?)/s/([^/]+)(/.*)?$")
+_ROUTE_JOB = re.compile(r"^(/api(?:/v1)?)/jobs/([^/]+)(/.*)?$")
+_ROUTE_FILE = re.compile(r"^/files/([^/]+)/([^/]+)$")
+
+
+def _route_label(request: Request) -> str:
+    """Шаблон маршрута для метрик (без sid/job_id/имени пресета)."""
+    path = request.url.path
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", None) if route is not None else None
+    if route_path and "{rest:path}" in str(route_path):
+        return "/api/{rest:path}"
+    m = _ROUTE_S.match(path)
+    if m:
+        prefix, _sid, rest = m.groups()
+        if rest and rest.startswith("/presets/") and rest != "/presets/":
+            rest = "/presets/{name}"
+        return f"{prefix}/s/{{sid}}{rest or ''}"
+    m = _ROUTE_JOB.match(path)
+    if m:
+        return f"{m.group(1)}/jobs/{{job_id}}{m.group(3) or ''}"
+    if _ROUTE_FILE.match(path):
+        return "/files/{sid}/{name}"
+    prefix = "/api/v1" if path == "/api/v1" or path.startswith("/api/v1/") else None
+    if prefix is None and (path == "/api" or path.startswith("/api/")):
+        prefix = "/api"
+    if prefix is not None:
+        rest = path[len(prefix) :] or "/"
+        return prefix + rest
+    if route_path:
+        return str(route_path)
+    if route is not None:
+        return "<static>"
+    return "<unmatched>"
 
 
 def _file_url(s: Session, name: str) -> str | None:
@@ -946,6 +985,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         workflow=workflows.get(settings.COMFYUI_WORKFLOW, registry),
         workflows=registry,
     )
+    metrics = Metrics()
     svc = AppServices(
         settings=settings,
         store=store,
@@ -956,6 +996,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         compose_sem=threading.BoundedSemaphore(settings.STUDIO_COMPOSE_CONCURRENCY),
         inpaint_sem=threading.BoundedSemaphore(settings.STUDIO_INPAINT_CONCURRENCY),
         detect_sem=threading.BoundedSemaphore(settings.STUDIO_SHIELD_CONCURRENCY),
+        metrics=metrics,
     )
 
     @asynccontextmanager
@@ -1024,6 +1065,111 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             content={"ready": ready, "db": db_ok, "storage": disk_ok, "comfyui": svc.comfy_ready},
         )
 
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics() -> Response:
+        """Prometheus text 0.0.4: HTTP-метрики + gauges хранилища/очереди/ресурсов."""
+
+        def collect() -> list[str]:
+            usage = svc.maint.usage()
+            disk = shutil.disk_usage(settings.STUDIO_TEMP)
+            job_rows = storage.job_counts()
+            lama = pipeline.lama_status()
+            gpu = pipeline.gpu_info()
+            gauges: list[str] = [
+                gauge(
+                    "process_resident_memory_bytes",
+                    "Текущий RSS процесса, байты.",
+                    process_rss_bytes(),
+                ),
+                gauge(
+                    "studio_storage_bytes",
+                    "Занято каталогом сессий, байты.",
+                    usage["total_bytes"],
+                ),
+                gauge(
+                    "studio_storage_max_bytes",
+                    "Квота каталога сессий, байты (0 — без квоты).",
+                    usage["max_bytes"],
+                ),
+                gauge("studio_sessions", "Число сессий в хранилище.", usage["sessions"]),
+                gauge(
+                    "studio_disk_free_bytes",
+                    "Свободно на ФС каталога сессий, байты.",
+                    disk.free,
+                ),
+                gauge(
+                    "studio_disk_total_bytes",
+                    "Размер ФС каталога сессий, байты.",
+                    disk.total,
+                ),
+                gauge(
+                    "studio_disk_used_ratio",
+                    "Доля занятого места ФС каталога сессий, 0..1.",
+                    (disk.used / disk.total) if disk.total else 0.0,
+                ),
+                gauge(
+                    "studio_lama_ready",
+                    "LaMa установлена и веса на месте (1/0).",
+                    1 if lama["ready"] else 0,
+                ),
+                gauge(
+                    "studio_gpu_available",
+                    "CUDA-устройство доступно (1/0).",
+                    1 if gpu.get("available") else 0,
+                ),
+            ]
+            gauges.extend(
+                gauge_family(
+                    "studio_jobs",
+                    "Задачи по виду и статусу (queued/running/done/error/cancelled).",
+                    [({"kind": kind, "status": status}, count) for kind, status, count in job_rows],
+                )
+            )
+            active: dict[str, int] = {}
+            for kind, status, count in job_rows:
+                if status in ("queued", "running"):
+                    active[kind] = active.get(kind, 0) + count
+            gauges.extend(
+                gauge_family(
+                    "studio_job_queue_depth",
+                    "Активные (queued + running) задачи по виду.",
+                    [
+                        ({"kind": kind}, active.get(kind, 0))
+                        for kind in sorted({"inpaint", "prompt"} | set(active))
+                    ],
+                )
+            )
+            if gpu.get("available"):
+                gauges.append(
+                    gauge(
+                        "studio_gpu_memory_used_bytes",
+                        "Занято памяти GPU (torch), байты.",
+                        gpu["used_bytes"],
+                    )
+                )
+                gauges.append(
+                    gauge(
+                        "studio_gpu_memory_total_bytes",
+                        "Всего памяти GPU (torch), байты.",
+                        gpu["total_bytes"],
+                    )
+                )
+            if svc.comfy_ready is not None:
+                gauges.append(
+                    gauge(
+                        "studio_comfyui_up",
+                        "Последний известный статус ComfyUI (1/0).",
+                        1 if svc.comfy_ready else 0,
+                    )
+                )
+            return gauges
+
+        gauge_lines = await run_in_threadpool(collect)
+        return Response(
+            content=metrics.render(gauge_lines),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
     @app.middleware("http")
     async def body_limit_middleware(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -1063,6 +1209,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         owner_var.set(owner)
         t0 = time.perf_counter()
         status = 500
+        record = request.url.path != "/metrics"
+        if record:
+            svc.metrics.request_started()
         try:
             response = await call_next(request)
             status = response.status_code
@@ -1070,6 +1219,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return response
         finally:
             ms = (time.perf_counter() - t0) * 1000.0
+            if record:
+                label = _route_label(request)
+                svc.metrics.request_finished(request.method, label, status, ms / 1000.0)
             log.info(
                 "request",
                 extra={

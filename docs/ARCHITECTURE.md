@@ -9,9 +9,10 @@
 
 ## 0. Актуальная архитектура M4 (после этапов 0–4)
 
-> Раздел 0 обновлён по итогам этапов 0–4: SQLite/задачи/TTL (M2), провайдеры
-> инпейнтинга и ComfyUI v2 (M3), окклюзии/валидация/пресеты/UX, ES-модули + e2e
-> и автопоиск щита YOLO-World ONNX (M4).
+> Раздел 0 обновлён по итогам этапов 0–4 (SQLite/задачи/TTL — M2, провайдеры
+> инпейнтинга и ComfyUI v2 — M3, окклюзии/валидация/пресеты/UX, ES-модули + e2e
+> и автопоиск щита YOLO-World ONNX — M4) и задач 5.3–5.4 этапа 5: бэкап/восстановление
+> (`scripts/backup.py`, `scripts/restore.py`, `albion-shop-backup.timer`) и `/metrics`.
 
 ### 0.1. Компоненты и карта модулей
 
@@ -19,7 +20,7 @@
 |---|---|
 | `server/config.py` | `Settings` (pydantic-settings): все лимиты и параметры из окружения/`.env` — загрузки, пиксели, сторона кадра/preview, история, LaMa, JSON, семафоры, `STUDIO_DEFAULT_OWNER`, ComfyUI, автопоиск щита (`STUDIO_SHIELD_MODEL/ENGINE/CONF/CONCURRENCY`), docs, лог. Свойства `max_upload_bytes`, `max_json_bytes`. Экземпляр настроек создаётся в `create_app`, глобальных констант времени импорта нет |
 | `server/sessions.py` | `Session(sid, owner, dir, quad, params, pinned, lock=RLock)` + `base_path()` (очищенный кадр, иначе исходник); `SessionStore`: восстановление сессий из SQLite и каталогов при старте (усыновление каталогов v0.1), `create(owner)`, `get(sid, owner)` (regex `sid` + проверка владельца → 404), `discard()`, `delete()`, `list(owner)`, `touch()`, `save_state()`, `set_pinned()` |
-| `server/storage.py` | SQLite-хранилище метаданных: `sessions` (owner, title, quad/params/presets JSON, pinned, updated_at) и `jobs` (status, progress, stage, error, result). WAL, `PRAGMA user_version` (v2 — `presets`, миграция v1→v2 через `ALTER TABLE`), одно подключение под `RLock`, `mark_interrupted_jobs()` после рестарта |
+| `server/storage.py` | SQLite-хранилище метаданных: `sessions` (owner, title, quad/params/presets JSON, pinned, updated_at) и `jobs` (status, progress, stage, error, result). WAL, `PRAGMA user_version` (v2 — `presets`, миграция v1→v2 через `ALTER TABLE`), одно подключение под `RLock`, `mark_interrupted_jobs()` после рестарта, `job_counts()`/`session_count()` для `/metrics` |
 | `server/jobs.py` | Фоновые задачи: `JobService.submit/cancel/stop`, `JobContext` (прогресс + флаг отмены), семафоры по видам (`inpaint`, `prompt`), статусы `queued/running/done/error/cancelled`, кооперативная отмена |
 | `server/maintenance.py` | `StorageManager`: подсчёт занятого места, TTL черновиков/закреплённых, глобальная квота, очистка (не трогает занятые сессии с активными задачами) |
 | `server/history.py` | История очистки: `history.json` + `history/step_XXXX.png`, `cleaned.png` как текущий шаг. `apply_image` (новый шаг, отбрасывание redo-ветки, trim по лимиту, синхронизация `cleaned.png`), `undo`, `redo`, `goto` (переход к любому шагу 0…N без удаления redo-ветки), `public_state`, `summary`, `load` (санитизация путей/битого JSON). `HistoryError` → 409 |
@@ -28,13 +29,15 @@
 | `server/providers.py` | Реестр движков удаления: `InpaintProvider` (Protocol), `OpenCVProvider`, `LamaProvider`, `get(name)` с безопасным fallback, `engines()` для `/caps` |
 | `server/workflows.py` | Реестр воркфлоу-шаблонов ComfyUI из `server/workflows/*.json`: `resolution` (прескейл), `grow_mask_by`, `sampler`, `scheduler`, `cfg`, `denoise_default`, `checkpoint` (рекомендуемые веса), `inpaint_model` (граф с `InpaintModelConditioning` для inpaint-чекпоинтов); `load_registry`, `get` с fallback на `default`, `describe` для `/caps` |
 | `server/comfy.py` | `ComfyUI`: `alive(force)` с кэшем 10 с, `pick_model()` (явная настройка → рекомендованный шаблоном → кэш → первый чекпойнт ComfyUI), `generate()` под `asyncio.Semaphore`, уникальные UUID-имена входов `shield_src_<token>.png`/`shield_mask_<token>.png` и префикс выхода `shield_studio_<token>`, `overwrite=false`, сборка workflow (`VAEEncodeForInpaint` или `InpaintModelConditioning` при `inpaint_model`), прескейл под `resolution`, опрос `/history/{pid}` с настраиваемым `POLL_INTERVAL`, таймаут, ошибки `RuntimeError`/`TimeoutError`, очистка истории/выходов |
-| `server/main.py` | `create_app(settings)` + `AppServices(settings, store, storage, maint, jobs, comfy, compose_sem, inpaint_sem, detect_sem)`; Pydantic-схемы (`ComposeBody`, `ExportBody`, `PromptBody`, `InpaintBody`, `PinBody`); роутеры API (`/api/v1` и временный алиас `/api`), файловый whitelist `/files/{sid}/{name}`, JSON-404 для неизвестных `/api/...`, `/healthz`, `/readyz`, `/caps` (включая `shield`), middleware лимита `Content-Length` и request-id/JSON-лога, обработчики 422/500, раздача `web/`; `lifespan` запускает фоновую очистку и сервис задач; `POST /s/{sid}/detect-shield` под `run_in_threadpool` и `detect_sem` |
+| `server/metrics.py` | Лёгкий реестр метрик Prometheus (без внешних зависимостей): counters (`studio_http_requests_total` по `method/route/status`, `studio_http_errors_total` по `status`), гистограмма `studio_http_request_duration_seconds` (бакеты 5 мс…60 с), in-flight gauge, `escape_label`, `gauge`/`gauge_family`, экспозиция text 0.0.4, сортировка серий, `Metrics` на приложение |
+| `server/main.py` | `create_app(settings)` + `AppServices(settings, store, storage, maint, jobs, comfy, compose_sem, inpaint_sem, detect_sem)` и `metrics`; Pydantic-схемы (`ComposeBody`, `ExportBody`, `PromptBody`, `InpaintBody`, `PinBody`); роутеры API (`/api/v1` и временный алиас `/api`), файловый whitelist `/files/{sid}/{name}`, JSON-404 для неизвестных `/api/...`, `/healthz`, `/readyz`, `/caps` (включая `shield`), **`/metrics`** (gauges: сессии, размер/квота, задачи и очередь по видам, диск ФС, RSS, аптайм, LaMa, ComfyUI, GPU из `nvidia-smi` в threadpool; сам `/metrics` не учитывается), middleware лимита `Content-Length`, request-id/JSON-лога и HTTP-метрик с нормализацией маршрутов (`/api/v1/s/{sid}/...` → `/api/v1/s/{sid}/...`, `/files/{sid}/<static>`), обработчики 422/500, раздача `web/`; `lifespan` запускает фоновую очистку и сервис задач; `POST /s/{sid}/detect-shield` под `run_in_threadpool` и `detect_sem` |
 | `web/js/*` | SPA без сборщика на нативных ES-модулях: `index.html`, `style.css`, `main.js` (точка входа), `state.js` (состояние, DOM-ссылки, дефолты), `geometry.js` (выпуклость/площадь/упорядочивание/point-in-poly), `api.js` (fetch/XHR/тосты/подтверждение/скачивание), `canvas.js` (три слоя, маски, UI-отрисовка по требованию), `ui.js` (виды/режимы/гейты/busy/углы), `compose.js` (live-композит, экспорт, параметры, пресеты, quad, сравнение), `jobs.js` (опрос задач, отмена, восстановление), `history.js` (инпейнт, undo/redo/goto, таймлайн), `input.js` (кисть/углы/горячие клавиши), `session.js` (загрузки, сброс, восстановление, caps), `onboard.js` (онбординг); self-hosted шрифты `web/fonts/` |
 | `tests/*` | `test_pipeline.py`, `test_history.py`, `test_comfy.py` (fake HTTP-сервер ComfyUI), `test_api_smoke.py` (сквозные сценарии, конкурентность, MPO-загрузка), `test_stage2.py` (рестарт, владельцы, задачи, TTL/квоты, `/readyz`), `test_stage3.py` (защитная маска, провайдеры), `test_stage4.py` (окклюдер, геометрия, статистика, пресеты, goto), `test_detect.py` (автопоиск 4.3: ONNX/classic/refine/API/503), `test_models_check.py`, `test_download_models.py`, `conftest.py` (в тестах модель детектора отсутствует → classic); `tests/e2e/editor.e2e.mjs` — Playwright-сценарий UI (53 проверки, включая автопоиск) |
-| `scripts/` | `bench_compose.py` — бенчмарк `pipeline.compose` 4096×2731 (время/пик RSS); `check_models.py` — качество удаления на GPU/ComfyUI; `download_models.py` — веса LaMa; `export_detector.py` — экспорт YOLO-World v2 в ONNX; `eval_detector.py` — метрики/скорость детектора на val/каталоге; `bench_lama_crops.py` — время LaMa на GT-кропах щитов |
+| `scripts/` | `bench_compose.py` — бенчмарк `pipeline.compose` 4096×2731 (время/пик RSS); `check_models.py` — качество удаления на GPU/ComfyUI; `download_models.py` — веса LaMa; `export_detector.py` — экспорт YOLO-World v2 в ONNX; `eval_detector.py` — метрики/скорость детектора на val/каталоге; `bench_lama_crops.py` — время LaMa на GT-кропах щитов; `backup.py` — online-снимок SQLite (`sqlite3.backup`) + сессии (без `exports/`, `*.tmp`, скрытых, `-wal/-shm`) → `manifest.json` (размеры/sha256) → `studio-backup-<UTC>.tar.gz` (атомарно `.partial` → rename), ротация `STUDIO_BACKUP_KEEP`; `restore.py` — проверка (`--verify-only`: gzip/tar, точный состав, путь без `..`/абсолюта/ссылок, размеры/sha256, `PRAGMA integrity_check`, таблицы `sessions`/`jobs`) и восстановление в пустой каталог (непустой — только `--force` с сохранением `.bak-<UTC>`) |
 | `pyproject.toml`, `Makefile`, `package.json`, `eslint.config.mjs` | ruff, mypy (+`pydantic.mypy`), pytest/coverage, ESLint 9 + `globals`; команды `install/run/test/lint/fmt/bench/up/down` |
 | `ci/github-actions-ci.yml` | CI-воркфлоу (перенести в `.github/workflows/ci.yml` после выдачи токену scope `workflow`): backend (ruff check/format, mypy, pytest --cov, bench), frontend (node --check, ESLint), e2e (Playwright + системный Chrome), docker build + smoke `/healthz` |
-| `Dockerfile`, `docker-compose*.yml`, `.dockerignore`, `.env.example` | Контейнер `python:3.12-slim-bookworm`, non-root `app`, healthcheck, named volumes, CPU/GPU-профили |
+| `Dockerfile`, `docker-compose*.yml`, `.dockerignore`, `.env.example` | Контейнер `python:3.12-slim-bookworm`, non-root `app`, healthcheck, named volumes, CPU/GPU-профили; `STUDIO_BACKUP_DIR`/`STUDIO_BACKUP_KEEP` в `.env.example` |
+| `deploy/` | `albion-shop.service` — systemd user-юнит сервера (8015); `albion-shop-backup.service`/`.timer` — ежедневный бэкап 03:30 (`Persistent=true`, случайный разброс); `prometheus-alerts.yml` — правила алертов (недоступность, 5xx > 5%, p95 > 2.5 с, диск > 80/90%, квота > 90%, очередь > 10, ComfyUI/GPU/VRAM) |
 
 ### 0.2. Поток запроса и состояние
 
@@ -251,15 +254,27 @@ replacement/очистки/шага истории или сессия заня�
   ONNX-модель лежит в `models/` (gitignored). GPU-профиль LaMa установлен в `.venv`
   (torch 2.13.0+cu130, `simple-lama-inpainting`), `/caps` отдаёт `lama:true`, `cuda:true`,
   `shield.active:"ml-onnx"`. Подробности — `docs/DEPLOYMENT.md` §8.
+- Наблюдаемость (5.4): `GET /metrics` (Prometheus text 0.0.4) на том же порту;
+  приложение отдаёт HTTP-метрики, очередь/сессии/диск/RSS/аптайм и GPU через
+  `nvidia-smi` (без импорта torch/CUDA-контекста); правила алертов —
+  `deploy/prometheus-alerts.yml`; дашборд-запросы и scrape-конфиг — `RUNBOOK.md` §4.
+- Бэкап (5.3): таймер `albion-shop-backup.timer` (03:30) → `scripts/backup.py` →
+  `/media/alexice/TEST/albion-shop-backups/studio-backup-*.tar.gz` (14 последних,
+  `STUDIO_BACKUP_KEEP`), проверка/восстановление — `scripts/restore.py`; в
+  `~/.config/systemd/user/` соседствуют чужие `albion-backup.*` (`albion-files`) —
+  имена наших юнитов только `albion-shop*`. Процедуры и учения — `RUNBOOK.md` §5.
 
 ### 0.8. Качество и проверки
 
-- 123 pytest-теста (`pytest --cov=server`); тесты покрывают
+- 131 pytest-тест (`pytest --cov=server`); тесты покрывают
   пайплайн, историю (undo/redo/goto), ComfyUI-адаптер (fake HTTP-сервер), API-валидацию,
   лимиты 413/422, path traversal, fallback LaMa, провайдеры инпейнтинга, окклюзии,
   валидацию/упорядочивание quad, статистику (`shield|surround|mix`), пресеты, конкурентность
   и изоляцию сессий, рестарт с SQLite, изоляцию владельцев, задачи/отмену/SSE, TTL и квоты,
-  `/readyz`, автопоиск щита (ML/classic/refine/API/503) и MPO-загрузки.
+  `/readyz`, автопоиск щита (ML/classic/refine/API/503), MPO-загрузки, а также этап 5
+  (`tests/test_stage5.py`: `/metrics` с лейблами/очередью/нормализацией путей,
+  roundtrip бэкап→проверка→восстановление, ротация, отказ на непустую цель/`--force`,
+  порча/подмена/`../`/битая БД, CLI `backup.py`/`restore.py`).
 - E2E: `tests/e2e/editor.e2e.mjs` (Playwright/headless Chrome) — **53 проверки** полного
   сценария UI (включая автопоиск); зелёный локально и в CI-шаблоне.
 - `ruff check`, `ruff format --check`, `mypy server` (с плагином `pydantic.mypy`),

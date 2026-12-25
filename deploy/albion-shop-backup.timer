@@ -1,0 +1,11 @@
+[Unit]
+Description=Ежедневный бэкап Albion Shop (03:30, persistent)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=15m
+Unit=albion-shop-backup.service
+
+[Install]
+WantedBy=timers.target

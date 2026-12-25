@@ -1,0 +1,15 @@
+[Unit]
+Description=Albion Shop — резервная копия данных (SQLite + сессии)
+Documentation=file:///home/alexice/projects/albion-shop/docs/RUNBOOK.md
+After=albion-shop.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/alexice/projects/albion-shop
+EnvironmentFile=-/home/alexice/projects/albion-shop/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/alexice/projects/albion-shop/.venv/bin/python scripts/backup.py
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal

@@ -246,6 +246,19 @@ class Storage:
             ).fetchone()
         return int(row[0])
 
+    def job_counts(self) -> list[tuple[str, str, int]]:
+        """Число задач по (kind, status) для метрик очереди."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status ORDER BY kind, status"
+            ).fetchall()
+        return [(str(r["kind"]), str(r["status"]), int(r["n"])) for r in rows]
+
+    def session_count(self) -> int:
+        with self._lock:
+            row = self._db.execute("SELECT COUNT(*) FROM sessions").fetchone()
+        return int(row[0])
+
     def mark_interrupted_jobs(self) -> int:
         """После рестарта незавершённые задачи не могут продолжиться."""
         cur = self._exec(
