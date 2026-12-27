@@ -32,7 +32,6 @@
     <span class="chip session mono" id="chipSession" hidden></span>
   </div>
   <div class="top-actions">
-    <button class="btn ghost" id="btnHelp" title="Показать подсказки по работе" aria-label="Показать подсказки">?</button>
     <button class="btn ghost" id="btnNew">Новая сессия</button>
     <button class="btn primary" id="btnExport" disabled>
       <svg viewBox="0 0 16 16"><path d="M8 2v8m0 0l-3-3m3 3l3-3M3 13h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -69,6 +68,18 @@
         <button class="tool toggle" id="btnCompare" title="До / После" aria-label="Сравнение до и после" disabled><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 3v10" stroke="currentColor" stroke-width="1.5"/><path d="M4.5 8h1.5M10 8h1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
       </div>
       <div class="stage-meta mono" id="stageMeta">—</div>
+      <button class="btn ghost sm help-btn" id="btnHelp" type="button" title="Горячие клавиши" aria-label="Горячие клавиши" aria-expanded="false" aria-controls="hints">?</button>
+    </div>
+    <div class="hints mono" id="hints" hidden>
+      <div class="hints-title">Горячие клавиши</div>
+      <div class="hints-grid">
+        <span><b>B</b> кисть</span><span><b>E</b> ластик</span><span><b>P</b> защитить</span><span><b>O</b> поверх</span>
+        <span><b>[ ]</b> размер кисти</span><span><b>ПКМ</b> стирает</span>
+        <span><b>1–9</b> точка щита</span><span><b>←↑↓→</b> сдвиг точки</span><span><b>Tab</b> следующая точка</span>
+        <span><b>ЛКМ</b> тянуть угол</span><span><b>2×ЛКМ</b> добавить/удалить точку</span><span><b>ЛКМ (пусто)</b> панорама</span>
+        <span><b>Alt+drag</b> сдвинуть весь контур</span><span><b>Колесо</b> масштаб</span><span><b>Пробел+drag</b> панорама</span>
+        <span><b>Ctrl+Z</b> отмена</span><span><b>Ctrl+Shift+Z</b> вернуть</span><span><b>Ctrl+0</b> вписать</span><span><b>Ctrl+1</b> 100%</span>
+      </div>
     </div>
 
     <div class="viewport" id="viewport">
@@ -109,6 +120,14 @@
       </div>
       <div class="render-dot" id="renderDot" hidden title="Рендер предпросмотра"></div>
       <div class="viewbadge mono" id="viewBadge" hidden>ИСХОДНИК</div>
+      <div class="zoom-bar" id="zoomBar" aria-label="Масштаб изображения">
+        <button class="tool" id="btnZoomOut" type="button" title="Уменьшить (колёсико вниз)" aria-label="Уменьшить">−</button>
+        <button class="zoom-label mono" id="zoomLabel" type="button" title="Текущий масштаб. Нажмите: вписать / 100%">Вписать</button>
+        <button class="tool" id="btnZoomIn" type="button" title="Увеличить (колёсико вверх)" aria-label="Увеличить">+</button>
+        <span class="vsep"></span>
+        <button class="tool zoom-preset" id="btnZoomFit" type="button" title="Вписать изображение в окно">Вписать</button>
+        <button class="tool zoom-preset" id="btnZoom100" type="button" title="Реальный размер 1:1 (100%)">1:1</button>
+      </div>
     </div>
 
     <div class="filmstrip" id="filmstrip">
@@ -121,7 +140,7 @@
       <span class="tl-title mono">Таймлайн</span>
       <div class="tl-track" id="timelineTrack" role="group" aria-label="Шаги очистки"></div>
     </div>
-    <div class="hints mono" id="hints"><span><b>B</b> кисть</span><span><b>E</b> ластик</span><span><b>P</b> защитить</span><span><b>O</b> поверх</span><span><b>[ ]</b> размер</span><span><b>1–4</b> угол</span><span><b>←↑↓→</b> сдвиг</span><span><b>Tab</b> угол</span><span><b>Ctrl+Z</b> отмена</span><span><b>Ctrl+Shift+Z</b> вернуть</span><span><b>Ctrl+V</b> вставить</span><span><b>ПКМ</b> стирает</span></div>
+
   </section>
 
   <aside class="panel" id="panel">
@@ -201,7 +220,10 @@
           <span>Фото для вставки на щит<br><small>клик или перетащите</small></span>
         </div>
       </div>
-      <button class="btn ghost wide" id="btnQuadAuto" type="button" disabled title="Автопоиск щита: ONNX-модель YOLO-World или контурный детектор; найденный четырёхугольник можно подвинуть вручную">Найти щит</button>
+      <div class="row">
+        <button class="btn ghost" id="btnQuadAuto" type="button" disabled title="Автопоиск щита: ONNX-модель YOLO-World или контурный детектор; найденный четырёхугольник можно подвинуть вручную">Найти щит</button>
+        <button class="btn ghost" id="btnFrameAuto" type="button" disabled title="Определить углы изображения внутри чёрной рамки по краям кадра">Найти рамку</button>
+      </div>
       <div class="row">
         <button class="btn ghost" id="btnReplPick">Выбрать файл</button>
         <button class="btn ghost" id="btnQuadReset" disabled>Сбросить углы</button>

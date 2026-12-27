@@ -5,15 +5,16 @@
  * @module input
  */
 import { S, IMG, V, els, clamp, coarse } from './state.js';
-import { hideConfirm, confirmAccept } from './api.js';
+import { hideConfirm, confirmAccept, toast } from './api.js';
 import {
   canPaint, strokeList, replayStrokes, updateCursor, requestUi, drawBase, quadScreen, ptr,
+  zoomAt, zoomIn, zoomOut, zoomFit, zoomActual, panBy,
 } from './canvas.js';
 import {
   updateGates, setMode, setTool, renderCornerInfo, showQuadAlert, clearQuadAlert, paintTrack,
 } from './ui.js';
 import { scheduleCompose, undoParams, redoParams } from './compose.js';
-import { quadValid, pointInPoly } from './geometry.js';
+import { quadValid, pointInPoly, insertPointOnEdge, removePoint } from './geometry.js';
 
 /* ═══ указатель: маска / углы / разделитель ═══ */
 let drag = null;
@@ -50,7 +51,8 @@ function canEditQuad() {
 }
 function setActiveCorner(i) {
   if (!S.quad || !S.hasRepl || S.busy || S.view === 'replacement') return;
-  S.activeCorner = ((i % 4) + 4) % 4;
+  const n = S.quad.length;
+  S.activeCorner = ((i % n) + n) % n;
   if (S.mode !== 'shield') setMode('shield');
   else { renderCornerInfo(); requestUi(); }
 }
@@ -122,11 +124,18 @@ function onKeyDown(e) {
   }
   if (mod && e.altKey && key === 'y') { e.preventDefault(); redoParams(); return; }
   const editingText = e.target instanceof Element && !!e.target.closest('input,textarea,select,[contenteditable]');
+  // Пробел — режим панорамирования (кроме полей и кнопок).
+  if (e.code === 'Space' && !editingText && !(e.target instanceof Element && e.target.closest('button,a,[role="button"],[role="tab"]'))) {
+    e.preventDefault();
+    if (!S.spaceHeld) { S.spaceHeld = true; updateCursor(); }
+    return;
+  }
   if (editingText) return;
-  // Tab по холсту перебирает углы 1→4, затем выпускает фокус дальше.
+  // Tab по холсту перебирает углы 1→N, затем выпускает фокус дальше.
   if (e.key === 'Tab' && document.activeElement === els.cvUi && canEditQuad() && S.mode === 'shield' && !mod && !e.altKey) {
+    const n = S.quad?.length || 4;
     const next = S.activeCorner + (e.shiftKey ? -1 : 1);
-    if (next >= 0 && next < 4) {
+    if (next >= 0 && next < n) {
       e.preventDefault();
       setActiveCorner(next);
       return;
@@ -138,10 +147,24 @@ function onKeyDown(e) {
     return;
   }
   if (mod && key === 'y') { e.preventDefault(); redoStroke(); return; }
-  if (!mod && !e.altKey && /^[1-4]$/.test(e.key)) {
+  // Зум: Ctrl/Cmd + (+/=) / (-) / (0) — работает и вне полей ввода.
+  if (mod && !e.altKey && (key === '=' || key === '+' || e.code === 'Equal' || e.code === 'NumpadAdd')) {
+    e.preventDefault(); zoomIn(); return;
+  }
+  if (mod && !e.altKey && (key === '-' || key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract')) {
+    e.preventDefault(); zoomOut(); return;
+  }
+  if (mod && !e.altKey && (key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')) {
+    e.preventDefault(); zoomFit(); return;
+  }
+  if (mod && !e.altKey && (key === '1' || e.code === 'Digit1')) {
+    // Ctrl+1 — 100% (не конфликтует с выбором угла, т.к. тут mod=true).
+    e.preventDefault(); zoomActual(); return;
+  }
+  if (!mod && !e.altKey && /^[1-9]$/.test(e.key)) {
     if (S.quad && S.hasRepl && S.view !== 'replacement' && S.sid) {
-      e.preventDefault();
-      setActiveCorner(+e.key - 1);
+      const idx = +e.key - 1;
+      if (idx < S.quad.length) { e.preventDefault(); setActiveCorner(idx); }
     }
     return;
   }
@@ -162,6 +185,12 @@ function onKeyDown(e) {
   if (e.key === '[' || e.key === ']') {
     els.rngBrush.value = clamp(+els.rngBrush.value + (e.key === ']' ? 6 : -6), 4, 200);
     els.rngBrush.dispatchEvent(new Event('input'));
+  }
+}
+
+function onKeyUp(e) {
+  if (e.code === 'Space') {
+    if (S.spaceHeld) { S.spaceHeld = false; updateCursor(); }
   }
 }
 
@@ -187,9 +216,18 @@ export function initInput() {
 
   els.cvUi.addEventListener('contextmenu', e => e.preventDefault());
   els.cvUi.addEventListener('pointerdown', e => {
-    if (S.busy || !IMG[S.view] || drag) return;
+    if (!IMG[S.view] || drag) return;
     const p = toImg(e);
     if (document.activeElement !== els.cvUi) els.cvUi.focus({ preventScroll: true });
+    // Панорамирование: средняя кнопка или пробел + левая кнопка.
+    if (e.button === 1 || (S.spaceHeld && e.button === 0)) {
+      e.preventDefault();
+      els.cvUi.setPointerCapture(e.pointerId);
+      drag = { type: 'pan', id: e.pointerId, lastX: p.x, lastY: p.y };
+      els.cvUi.style.cursor = 'grabbing';
+      return;
+    }
+    if (S.busy) return;
     els.cvUi.setPointerCapture(e.pointerId);
     if (S.compare && S.view === 'result') {
       const dx = V.ox + S.comparePos * V.iw * V.k;
@@ -201,14 +239,19 @@ export function initInput() {
     }
     if (S.mode === 'shield' && S.quad && S.view !== 'replacement') {
       const pts = quadScreen(), hitR = coarse ? 24 : 13;
-      for (let i = 0; i < 4; i++)
+      for (let i = 0; i < pts.length; i++)
         if (Math.hypot(p.x - pts[i][0], p.y - pts[i][1]) < hitR) {
           S.activeCorner = i;
           renderCornerInfo();
           drag = { type: 'corner', i, id: e.pointerId };
           return;
         }
-      if (pointInPoly(p.x, p.y, pts)) { drag = { type: 'move', id: e.pointerId, last: p }; return; }
+      // Alt+drag внутри выделения — перенос всего контура.
+      if (e.altKey && pointInPoly(p.x, p.y, pts)) { drag = { type: 'move', id: e.pointerId, last: p }; return; }
+      // ЛКМ по пустому месту в режиме щита — панорама изображения.
+      drag = { type: 'pan', id: e.pointerId, lastX: p.x, lastY: p.y };
+      els.cvUi.style.cursor = 'grabbing';
+      return;
     }
     if (canPaint()) startPaint(e, p);
   });
@@ -216,6 +259,7 @@ export function initInput() {
     const p = toImg(e);
     ptr.x = p.x; ptr.y = p.y; ptr.inside = true;
     if (!drag) {
+      if (S.spaceHeld) { els.cvUi.style.cursor = 'grab'; return; }
       const oldHover = S.hoverCorner, oldInside = S.hoverInside;
       S.hoverCorner = -1; S.hoverInside = false;
       if (S.mode === 'shield' && S.quad && S.view !== 'replacement') {
@@ -228,6 +272,12 @@ export function initInput() {
       updateCursor(); return;
     }
     if (e.pointerId !== drag.id) return;
+    if (drag.type === 'pan') {
+      const dx = p.x - drag.lastX, dy = p.y - drag.lastY;
+      drag.lastX = p.x; drag.lastY = p.y;
+      panBy(dx, dy);
+      return;
+    }
     if (drag.type === 'paint') {
       const st = drag.list[drag.list.length - 1];
       const last = st.pts[st.pts.length - 1];
@@ -256,5 +306,77 @@ export function initInput() {
     if (!drag) { S.hoverCorner = -1; S.hoverInside = false; updateCursor(); requestUi(); }
   });
 
+  // Двойной клик в режиме щита: добавить точку на ребре / удалить существующую.
+  els.cvUi.addEventListener('dblclick', e => {
+    if (!IMG[S.view] || S.busy) return;
+    if (S.mode !== 'shield' || !S.quad || S.view === 'replacement') return;
+    const p = toImg(e);
+    const pts = quadScreen();
+    const hitR = coarse ? 24 : 13;
+    for (let i = 0; i < pts.length; i++) {
+      if (Math.hypot(p.x - pts[i][0], p.y - pts[i][1]) < hitR) {
+        const next = removePoint(S.quad, i);
+        if (next) {
+          S.quad = next;
+          S.activeCorner = Math.max(0, Math.min(S.activeCorner, next.length - 1));
+          clearQuadAlert();
+          renderCornerInfo();
+          scheduleCompose();
+          requestUi();
+          toast('info', 'Точка удалена');
+        } else {
+          toast('warn', 'Нужно минимум 4 точки');
+        }
+        return;
+      }
+    }
+    const tol = 20 / Math.max(V.k * Math.max(V.iw, V.ih), 1e-6);
+    const ins = insertPointOnEdge(S.quad, p.nx, p.ny, tol);
+    if (!ins) return;
+    const q = ins.pts;
+    const n = q.length;
+    const idx = ins.index;
+    const cur = q[idx];
+    const cx = q.reduce((sum, a) => sum + a[0], 0) / n;
+    const cy = q.reduce((sum, a) => sum + a[1], 0) / n;
+    let vx = cx - cur[0], vy = cy - cur[1];
+    const vl = Math.hypot(vx, vy) || 1;
+    vx /= vl; vy /= vl;
+    const inset = 4 / Math.max(V.k * Math.max(V.iw, V.ih), 1e-6);
+    q[idx] = [cur[0] + vx * inset, cur[1] + vy * inset];
+    if (!quadValid(q)) {
+      q[idx] = [cur[0] + vx * inset * 3, cur[1] + vy * inset * 3];
+      if (!quadValid(q)) { toast('warn', 'Точку нельзя добавить здесь (контур станет невыпуклым)'); return; }
+    }
+    S.quad = q;
+    S.activeCorner = idx;
+    clearQuadAlert();
+    renderCornerInfo();
+    scheduleCompose();
+    requestUi();
+    toast('info', `Точка ${idx + 1} добавлена (двойной клик по точке — удалить)`);
+  });
+
+  // Зум колёсиком мыши (над холстом).
+  els.viewport.addEventListener('wheel', e => {
+    if (!IMG[S.view]) return;
+    e.preventDefault();
+    const r = els.viewport.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
+    const factor = e.ctrlKey ? (e.deltaY < 0 ? 1.06 : 1 / 1.06) : (e.deltaY < 0 ? 1.12 : 1 / 1.12);
+    zoomAt(factor, x, y);
+  }, { passive: false });
+
+  // Кнопки масштаба.
+  els.btnZoomIn?.addEventListener('click', () => zoomIn());
+  els.btnZoomOut?.addEventListener('click', () => zoomOut());
+  els.btnZoomFit?.addEventListener('click', () => zoomFit());
+  els.btnZoom100?.addEventListener('click', () => zoomActual());
+  els.zoomLabel?.addEventListener('click', () => {
+    if (V.zoomMode === 'fit') zoomActual(); else zoomFit();
+  });
+
   window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
 }

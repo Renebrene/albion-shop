@@ -595,6 +595,159 @@ def detect_classic(
     return out
 
 
+def detect_frame(
+    img: np.ndarray, *, max_candidates: int = 3, work_side: int = 1000
+) -> list[dict[str, Any]]:
+    """Находит углы изображения внутри рамки по краям кадра.
+
+    Рамка может быть чёрной, серой или почти любой однотонной: детектор ищет
+    контрастную границу между краем кадра (рамкой) и содержимым. Возвращает
+    кандидаты с нормализованным quad.
+    """
+    h0, w0 = img.shape[:2]
+    if h0 < 20 or w0 < 20:
+        return []
+    k = min(1.0, work_side / max(h0, w0))
+    small = (
+        cv2.resize(img, (round(w0 * k), round(h0 * k)), interpolation=cv2.INTER_AREA)
+        if k < 1.0
+        else img
+    )
+    h, w = small.shape[:2]
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    # 1) Контраст от цвета рамки (работает для чёрной/серой/белой рамки).
+    border = np.concatenate([small[0, :, :], small[-1, :, :], small[:, 0, :], small[:, -1, :]], axis=0)
+    border_med = np.median(border, axis=0).astype(np.float32)
+    diff = np.max(np.abs(small.astype(np.float32) - border_med[None, None, :]), axis=2)
+    # Порог: заметное отличие от рамки (но не шум сжатия).
+    border_spread = float(np.percentile(np.max(np.abs(border.astype(np.float32) - border_med), axis=1), 90))
+    thr = max(16.0, min(70.0, border_spread * 2.5 + 18.0))
+    mask_color = (diff > thr).astype(np.uint8) * 255
+
+    # 2) Градиентная маска: сильные края по яркости (подхватывает контрастную границу).
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy)
+    mag_u8 = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    _, mask_edge = cv2.threshold(mag_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Замыкаем границы в контур.
+    mask_edge = cv2.morphologyEx(mask_edge, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
+
+    # Объединяем: «не похоже на рамку» ИЛИ внутренняя область от замкнутых краёв.
+    # Заполняем замкнутые контуры градиентной маски.
+    contours_e, _ = cv2.findContours(mask_edge, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    mask_fill = np.zeros((h, w), np.uint8)
+    for c in contours_e:
+        if cv2.contourArea(c) > (h * w) * 0.01:
+            cv2.drawContours(mask_fill, [c], -1, 255, -1)
+
+    mask = cv2.bitwise_or(mask_color, mask_fill)
+
+    # Морфология: убираем шум у краёв, сохраняем крупную внутреннюю область.
+    kernel = np.ones((7, 7), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+    # Немного отступаем от края кадра, чтобы рамка по самому краю не прилипала.
+    m = max(2, int(min(h, w) * 0.005))
+    mask[:m, :] = 0
+    mask[-m:, :] = 0
+    mask[:, :m] = 0
+    mask[:, -m:] = 0
+
+    # Берём компоненту, связанную с центром кадра (содержимое).
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        # fallback: без обнуления краёв
+        mask2 = cv2.bitwise_or(mask_color, mask_fill)
+        mask2 = cv2.morphologyEx(mask2, cv2.MORPH_CLOSE, kernel, iterations=2)
+        mask2 = cv2.morphologyEx(mask2, cv2.MORPH_OPEN, kernel, iterations=1)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask2, connectivity=8)
+        if n <= 1:
+            return []
+
+    cy0, cx0 = h // 2, w // 2
+    center_label = int(labels[cy0, cx0])
+    if center_label == 0:
+        areas = [(int(stats[i, cv2.CC_STAT_AREA]), i) for i in range(1, n)]
+        if not areas:
+            return []
+        center_label = max(areas)[1]
+    comp = (labels == center_label).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return []
+    contour = max(contours, key=cv2.contourArea)
+    area = float(cv2.contourArea(contour))
+    frame_area = float(w * h)
+    if area >= frame_area * 0.999 or area < frame_area * 0.05:
+        return []
+
+    peri = float(cv2.arcLength(contour, True))
+    quad: np.ndarray | None = None
+    for eps in (0.008, 0.012, 0.02, 0.03, 0.04, 0.06):
+        approx = cv2.approxPolyDP(contour, eps * peri, True).reshape(-1, 2)
+        if len(approx) == 4:
+            quad = approx.astype(np.float32)
+            break
+    if quad is None:
+        rect = cv2.minAreaRect(contour)
+        quad = cv2.boxPoints(rect).astype(np.float32)
+    ordered = _order_and_check(quad)
+    if ordered is None:
+        hull = cv2.convexHull(contour)
+        peri_h = float(cv2.arcLength(hull, True))
+        for eps in (0.01, 0.02, 0.03, 0.05, 0.08):
+            approx = cv2.approxPolyDP(hull, eps * peri_h, True).reshape(-1, 2)
+            if len(approx) == 4:
+                ordered = _order_and_check(approx.astype(np.float32))
+                if ordered is not None:
+                    break
+        if ordered is None:
+            rect = cv2.minAreaRect(contour)
+            ordered = _order_px(cv2.boxPoints(rect).astype(np.float32))
+
+    # Отсекаем результат, совпадающий с целым кадром (рамки нет).
+    norm = _normalized_quad(ordered / k, w0, h0)
+    xs = [p[0] for p in norm]
+    ys = [p[1] for p in norm]
+    margin = 0.01
+    if min(xs) < margin and min(ys) < margin and max(xs) > 1 - margin and max(ys) > 1 - margin:
+        area_norm = _quad_area(np.array(norm, dtype=np.float32))
+        if area_norm > 0.97:
+            return []
+
+    return [
+        {
+            "quad": norm,
+            "score": 1.0,
+            "label": "frame",
+            "box": [
+                round(float(min(xs) * w0), 1),
+                round(float(min(ys) * h0), 1),
+                round(float(max(xs) * w0), 1),
+                round(float(max(ys) * h0), 1),
+            ],
+        }
+    ]
+
+
+def detect_frame_quad(img: np.ndarray, *, max_candidates: int = 3) -> dict[str, Any]:
+    """Фасад детектора рамки: возвращает структуру как detect_shield."""
+    t0 = time.perf_counter()
+    candidates = detect_frame(img, max_candidates=max_candidates)
+    ms = int(round((time.perf_counter() - t0) * 1000))
+    return {
+        "engine": "frame",
+        "candidates": candidates,
+        "ms": ms,
+        "note": None,
+        "conf": 0.0,
+        "classes": ["frame"],
+    }
+
+
 # --------------------------------------------------------------------------- #
 # Фасад
 # --------------------------------------------------------------------------- #

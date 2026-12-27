@@ -163,13 +163,13 @@ def load_image_bgr(
 # Валидация геометрии и маски
 # --------------------------------------------------------------------------- #
 def validate_quad(q: Any) -> list[list[float]]:
-    """4 точки [TL, TR, BR, BL] в долях кадра.
+    """N точек (N>=4) в долях кадра. Для 4 точек — обычный quad.
 
     Проверяет конечность чисел, выпуклость и отсутствие самопересечений;
     координаты мягко ограничиваются диапазоном [-1, 2].
     """
-    if not isinstance(q, (list, tuple)) or len(q) != 4:
-        raise QuadError("Нужны 4 угла щита")
+    if not isinstance(q, (list, tuple)) or len(q) < 4 or len(q) > 32:
+        raise QuadError("Нужно от 4 до 32 углов")
     pts: list[list[float]] = []
     for pt in q:
         if not isinstance(pt, (list, tuple)) or len(pt) != 2:
@@ -182,19 +182,20 @@ def validate_quad(q: Any) -> list[list[float]]:
             raise QuadError("Некорректный угол щита")
         pts.append([max(-1.0, min(2.0, x)), max(-1.0, min(2.0, y))])
 
+    n = len(pts)
     crosses: list[float] = []
-    for i in range(4):
+    for i in range(n):
         x1, y1 = pts[i]
-        x2, y2 = pts[(i + 1) % 4]
-        x3, y3 = pts[(i + 2) % 4]
+        x2, y2 = pts[(i + 1) % n]
+        x3, y3 = pts[(i + 2) % n]
         crosses.append((x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2))
     if not (all(c > 1e-9 for c in crosses) or all(c < -1e-9 for c in crosses)):
         raise QuadError(
-            "Углы щита должны образовывать выпуклый четырёхугольник без самопересечений"
+            "Углы должны образовывать выпуклый контур без самопересечений"
         )
 
     area = 0.5 * abs(
-        sum(pts[i][0] * pts[(i + 1) % 4][1] - pts[(i + 1) % 4][0] * pts[i][1] for i in range(4))
+        sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
     )
     if area < 1e-4:
         raise QuadError("Область щита слишком мала")
@@ -435,28 +436,67 @@ def _quad_points(q: Any) -> list[tuple[float, float]]:
     return pts
 
 
-def order_quad(q: Any) -> list[list[float]]:
-    """Автоупорядочивание 4 углов: [TL, TR, BR, BL] по часовой стрелке.
+def _poly_points(q: Any) -> list[tuple[float, float]]:
+    if not isinstance(q, (list, tuple)) or len(q) < 4 or len(q) > 32:
+        raise QuadError("Нужно от 4 до 32 углов")
+    pts: list[tuple[float, float]] = []
+    for pt in q:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise QuadError("Некорректный угол щита")
+        try:
+            x, y = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError) as exc:
+            raise QuadError("Некорректный угол щита") from exc
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise QuadError("Некорректный угол щита")
+        pts.append((x, y))
+    return pts
 
-    Полезно, если клиент прислал углы в произвольном порядке (например,
-    после распознавания или ручного ввода). Итог проходит validate_quad.
+
+def order_quad(q: Any) -> list[list[float]]:
+    """Автоупорядочивание углов по часовой стрелке (TL первым).
+
+    Работает для N>=4 точек. Итог проходит validate_quad.
     """
-    pts = _quad_points(q)
-    cx = sum(p[0] for p in pts) / 4.0
-    cy = sum(p[1] for p in pts) / 4.0
+    pts = _poly_points(q)
+    n = len(pts)
+    cx = sum(p[0] for p in pts) / n
+    cy = sum(p[1] for p in pts) / n
     ordered = sorted(pts, key=lambda p: math.atan2(p[1] - cy, p[0] - cx))
-    # Начинаем с верхнего левого угла (минимальная сумма координат).
-    start = min(range(4), key=lambda i: ordered[i][0] + ordered[i][1])
+    start = min(range(n), key=lambda i: ordered[i][0] + ordered[i][1])
     ordered = ordered[start:] + ordered[:start]
-    # В координатах изображения (y вниз) обход TL→TR→BR→BL даёт
-    # положительную ориентированную площадь.
     area2 = sum(
-        ordered[i][0] * ordered[(i + 1) % 4][1] - ordered[(i + 1) % 4][0] * ordered[i][1]
-        for i in range(4)
+        ordered[i][0] * ordered[(i + 1) % n][1] - ordered[(i + 1) % n][0] * ordered[i][1]
+        for i in range(n)
     )
     if area2 < 0:
         ordered = [ordered[0], *reversed(ordered[1:])]
     return validate_quad([[x, y] for x, y in ordered])
+
+
+def _homography_corners(pts: np.ndarray) -> np.ndarray:
+    """4 точки [TL,TR,BR,BL] для гомографии из N-точечного выпуклого полигона."""
+    n = len(pts)
+    if n == 4:
+        return pts.astype(np.float32)
+    s = pts[:, 0] + pts[:, 1]
+    d = pts[:, 0] - pts[:, 1]
+    quad = np.array([pts[int(np.argmin(s))], pts[int(np.argmax(d))],
+                     pts[int(np.argmax(s))], pts[int(np.argmin(d))]], dtype=np.float32)
+    if len(np.unique(np.round(quad, 3), axis=0)) < 4:
+        x1, y1 = float(pts[:, 0].min()), float(pts[:, 1].min())
+        x2, y2 = float(pts[:, 0].max()), float(pts[:, 1].max())
+        quad = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+    # Упорядочиваем как TL,TR,BR,BL (по часовой, y вниз).
+    c = quad.mean(axis=0)
+    ang = np.arctan2(quad[:, 1] - c[1], quad[:, 0] - c[0])
+    quad = quad[np.argsort(ang)]
+    start = int(np.argmin(quad[:, 0] + quad[:, 1]))
+    quad = np.roll(quad, -start, axis=0)
+    area2 = float(sum(quad[i, 0] * quad[(i + 1) % 4, 1] - quad[(i + 1) % 4, 0] * quad[i, 1] for i in range(4)))
+    if area2 < 0:
+        quad = np.array([quad[0], quad[3], quad[2], quad[1]], dtype=np.float32)
+    return quad.astype(np.float32)
 
 
 def compose(
@@ -469,7 +509,9 @@ def compose(
 ) -> np.ndarray:
     """Вставка replacement в quad (гомография) с цветокоррекцией и растушёвкой.
 
-    quad — 4 нормализованные точки [TL,TR,BR,BL]; scale — preview/full для px-параметров.
+    quad — 4+ нормализованные точки (выпуклый полигон); для гомографии
+    берутся 4 крайних угла, для маски — весь полигон.
+    scale — preview/full для px-параметров.
     occluder — маска 0/255 объектов перед щитом (провода, ветки): там альфа
     обнуляется, и остаются пиксели исходника.
     stats — откуда брать статистику цвета/света/зерна: «shield» (внутри щита,
@@ -478,9 +520,10 @@ def compose(
     поэтому память и время не зависят от площади всего кадра.
     """
     H, W = base.shape[:2]
-    dst = np.array([[float(x) * W, float(y) * H] for x, y in quad], dtype=np.float32)
-    if len(dst) != 4 or not np.isfinite(dst).all() or cv2.contourArea(dst) < 25:
+    poly_dst = np.array([[float(x) * W, float(y) * H] for x, y in quad], dtype=np.float32)
+    if len(poly_dst) < 4 or not np.isfinite(poly_dst).all() or cv2.contourArea(poly_dst) < 25:
         raise ValueError("Область щита слишком мала или вырождена")
+    dst = _homography_corners(poly_dst)
 
     opacity = max(0.0, min(1.0, float(p.get("opacity", 100)) / 100.0))
     if opacity <= 0.0:
@@ -496,8 +539,8 @@ def compose(
     if stats not in STATS_SOURCES:
         raise ValueError(f"Неизвестный источник статистики: {stats}")
 
-    bbox_w = max(1.0, float(dst[:, 0].max() - dst[:, 0].min()))
-    bbox_h = max(1.0, float(dst[:, 1].max() - dst[:, 1].min()))
+    bbox_w = max(1.0, float(poly_dst[:, 0].max() - poly_dst[:, 0].min()))
+    bbox_h = max(1.0, float(poly_dst[:, 1].max() - poly_dst[:, 1].min()))
     # Ширина кольца окружения для stats=surround/mix (в пикселях кадра).
     ring_px = 0
     if stats != "shield":
@@ -511,10 +554,10 @@ def compose(
         margin = max(margin, int(math.ceil(4.0 * f)) + 2)
     if k_light > 0:
         margin = max(margin, int(math.ceil(4.0 * sigma_light)) + 2)
-    x0 = max(0, int(math.floor(float(dst[:, 0].min()))) - margin)
-    x1 = min(W, int(math.ceil(float(dst[:, 0].max()))) + margin)
-    y0 = max(0, int(math.floor(float(dst[:, 1].min()))) - margin)
-    y1 = min(H, int(math.ceil(float(dst[:, 1].max()))) + margin)
+    x0 = max(0, int(math.floor(float(poly_dst[:, 0].min()))) - margin)
+    x1 = min(W, int(math.ceil(float(poly_dst[:, 0].max()))) + margin)
+    y0 = max(0, int(math.floor(float(poly_dst[:, 1].min()))) - margin)
+    y1 = min(H, int(math.ceil(float(poly_dst[:, 1].max()))) + margin)
     if x1 <= x0 or y1 <= y0:
         raise ValueError("Область щита вне кадра")
     rw, rh = x1 - x0, y1 - y0
@@ -551,7 +594,7 @@ def compose(
     )
 
     qm = np.zeros((rh, rw), np.uint8)
-    dst_roi = dst - np.array([x0, y0], dtype=np.float32)
+    dst_roi = poly_dst - np.array([x0, y0], dtype=np.float32)
     cv2.fillPoly(qm, [dst_roi.astype(np.int32)], 255)
     sel = qm > 0
     if not sel.any():

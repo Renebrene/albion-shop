@@ -95,9 +95,11 @@ export function renderCornerInfo() {
   els.cornerInfo.hidden = !show;
   if (!show) return;
   const q = S.quad[i];
-  const name = ['TL', 'TR', 'BR', 'BL'][i];
+  const names = ['TL', 'TR', 'BR', 'BL'];
+  const name = names[i] || `P${i + 1}`;
+  const n = S.quad.length;
   els.cornerInfo.textContent =
-    `Угол ${i + 1} · ${name} · x ${(q[0] * 100).toFixed(1)}% · y ${(q[1] * 100).toFixed(1)}% · Tab — следующий`;
+    `Точка ${i + 1}/${n} · ${name} · x ${(q[0] * 100).toFixed(1)}% · y ${(q[1] * 100).toFixed(1)}% · Tab — следующая · двойной клик — добавить/удалить`;
 }
 
 /* ═══ виды, режимы, инструменты ═══ */
@@ -190,7 +192,11 @@ export function updateGates() {
   els.btnQuadReset.disabled = !S.hasRepl || !idle || S.detectBusy;
   els.btnQuadOrder.disabled = !(S.hasRepl && S.quad && idle) || S.detectBusy;
   els.btnQuadAuto.disabled = !S.sid || !idle || S.detectBusy;
-  els.btnQuadAuto.textContent = S.detectBusy ? 'Ищу щит…' : 'Найти щит';
+  els.btnQuadAuto.textContent = S.detectBusy ? 'Ищу…' : 'Найти щит';
+  if (els.btnFrameAuto) {
+    els.btnFrameAuto.disabled = !S.sid || !idle || S.detectBusy;
+    els.btnFrameAuto.textContent = S.detectBusy ? 'Ищу…' : 'Найти рамку';
+  }
   els.btnNew.disabled = !idle;
   els.btnSourcePick.disabled = !idle;
   els.btnReplPick.disabled = !idle;

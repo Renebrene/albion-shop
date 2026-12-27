@@ -21,16 +21,130 @@ export function sizeCanvases() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
   fitView(); replayStrokes(); drawBase();
+  syncZoomUi();
+}
+
+function clampPan() {
+  // Не даём увести изображение полностью за край (минимум 40 px видно).
+  const w = V.iw * V.k, h = V.ih * V.k;
+  const minX = 40 - w / 2 - V.vw / 2;
+  const maxX = V.vw / 2 + w / 2 - 40;
+  const minY = 40 - h / 2 - V.vh / 2;
+  const maxY = V.vh / 2 + h / 2 - 40;
+  V.panX = Math.max(minX, Math.min(maxX, V.panX));
+  V.panY = Math.max(minY, Math.min(maxY, V.panY));
+}
+
+function applyView() {
+  V.k = Math.max(0.01, V.fitK * V.zoom);
+  clampPan();
+  V.ox = (V.vw - V.iw * V.k) / 2 + V.panX;
+  V.oy = (V.vh - V.ih * V.k) / 2 + V.panY;
+  const img = IMG[S.view];
+  els.stageMeta.textContent = img ? `${V.iw}×${V.ih} · ${Math.round(V.k * 100)}%` : (S.sid ? `${S.srcW}×${S.srcH}` : '—');
+  drawBase();
+  syncZoomUi();
 }
 
 /** Вписывает текущее изображение в холст с полями 14 px и обновляет метаданные. */
 export function fitView() {
   const img = IMG[S.view];
-  if (!img) { els.stageMeta.textContent = S.sid ? `${S.srcW}×${S.srcH}` : '—'; return; }
+  if (!img) {
+    V.iw = 0; V.ih = 0; V.fitK = 1; V.k = 1; V.ox = 0; V.oy = 0; V.panX = 0; V.panY = 0;
+    els.stageMeta.textContent = S.sid ? `${S.srcW}×${S.srcH}` : '—';
+    syncZoomUi();
+    return;
+  }
   V.iw = img.naturalWidth; V.ih = img.naturalHeight;
-  V.k = Math.min((V.vw - 28) / V.iw, (V.vh - 28) / V.ih);
-  V.ox = (V.vw - V.iw * V.k) / 2; V.oy = (V.vh - V.ih * V.k) / 2;
+  V.fitK = Math.min((V.vw - 28) / V.iw, (V.vh - 28) / V.ih);
+  if (V.zoomMode === 'fit') { V.zoom = 1; V.panX = 0; V.panY = 0; }
+  V.k = V.fitK * V.zoom;
+  clampPan();
+  V.ox = (V.vw - V.iw * V.k) / 2 + V.panX;
+  V.oy = (V.vh - V.ih * V.k) / 2 + V.panY;
   els.stageMeta.textContent = `${V.iw}×${V.ih} · ${Math.round(V.k * 100)}%`;
+  syncZoomUi();
+}
+
+/** Сбрасывает зум/пан в режим «вписать» (без перерисовки). */
+export function resetZoom() { V.zoomMode = 'fit'; V.zoom = 1; V.panX = 0; V.panY = 0; }
+
+/** Сброс масштаба к режиму «вписать». */
+export function zoomFit() {
+  resetZoom();
+  fitView(); drawBase(); syncZoomUi();
+}
+
+/** Реальный размер 1:1 (100% от пикселей изображения). */
+export function zoomActual() {
+  if (!IMG[S.view]) return;
+  V.zoomMode = 'free';
+  V.zoom = 1 / Math.max(V.fitK, 1e-6);
+  V.panX = 0; V.panY = 0;
+  V.k = 1;
+  V.ox = (V.vw - V.iw) / 2;
+  V.oy = (V.vh - V.ih) / 2;
+  els.stageMeta.textContent = `${V.iw}×${V.ih} · 100%`;
+  drawBase(); syncZoomUi();
+}
+
+/**
+ * Зум относительно точки экрана (CSS px внутри viewport).
+ * @param {number} factor множитель (>1 приблизить)
+ * @param {number} cx координата X в viewport
+ * @param {number} cy координата Y в viewport
+ */
+export function zoomAt(factor, cx, cy) {
+  if (!IMG[S.view]) return;
+  const oldK = V.k;
+  const newZoom = Math.max(0.05, Math.min(40, V.zoom * factor));
+  const newK = V.fitK * newZoom;
+  if (Math.abs(newK - oldK) < 1e-6) return;
+  const ix = (cx - V.ox) / oldK;
+  const iy = (cy - V.oy) / oldK;
+  V.zoom = newZoom;
+  V.zoomMode = 'free';
+  V.k = newK;
+  V.ox = cx - ix * V.k;
+  V.oy = cy - iy * V.k;
+  V.panX = V.ox - (V.vw - V.iw * V.k) / 2;
+  V.panY = V.oy - (V.vh - V.ih * V.k) / 2;
+  clampPan();
+  V.ox = (V.vw - V.iw * V.k) / 2 + V.panX;
+  V.oy = (V.vh - V.ih * V.k) / 2 + V.panY;
+  els.stageMeta.textContent = `${V.iw}×${V.ih} · ${Math.round(V.k * 100)}%`;
+  drawBase(); syncZoomUi();
+}
+
+/** Увеличить к центру. */
+export function zoomIn() { zoomAt(1.25, V.vw / 2, V.vh / 2); }
+/** Уменьшить от центра. */
+export function zoomOut() { zoomAt(1 / 1.25, V.vw / 2, V.vh / 2); }
+
+/** Панорамирование на дельту в CSS px. */
+export function panBy(dx, dy) {
+  if (!IMG[S.view]) return;
+  V.zoomMode = 'free';
+  V.panX += dx;
+  V.panY += dy;
+  applyView();
+}
+
+/** Синхронизирует подпись и активные кнопки масштаба. */
+export function syncZoomUi() {
+  if (!els.zoomLabel) return;
+  const img = IMG[S.view];
+  if (!img) {
+    els.zoomLabel.textContent = '—';
+    els.btnZoomFit?.classList.remove('active');
+    els.btnZoom100?.classList.remove('active');
+    return;
+  }
+  const pct = Math.round(V.k * 100);
+  els.zoomLabel.textContent = V.zoomMode === 'fit' ? `Вписать ${pct}%` : `${pct}%`;
+  els.btnZoomFit?.classList.toggle('active', V.zoomMode === 'fit');
+  const is100 = Math.abs(V.k - 1) < 0.01;
+  els.btnZoom100?.classList.toggle('active', is100 && V.zoomMode !== 'fit');
 }
 
 /** Изображение-база для левой части сравнения «до/после». */
@@ -231,7 +345,8 @@ requestUi();
 /** Подбирает CSS-курсор холста под текущий режим и наведение на угол/щит. */
 export function updateCursor() {
   let c = 'default';
-  if (S.busy) c = 'wait';
+  if (S.spaceHeld) c = 'grab';
+  else if (S.busy) c = 'wait';
   else if (S.mode === 'shield' && S.tool === 'occluder' && S.view === 'result') c = 'none';
   else if (S.mode === 'shield' && S.quad && S.view !== 'replacement')
     c = S.hoverCorner >= 0 ? 'grab' : (S.hoverInside ? 'move' : 'default');

@@ -165,6 +165,23 @@ body{
 .viewbadge.v-cleaned{color:var(--cyan);border-color:rgba(34,211,238,.45)}
 .viewbadge.v-replacement{color:var(--magenta);border-color:rgba(255,61,138,.45)}
 
+/* ── масштаб холста ── */
+.zoom-bar{position:absolute;right:12px;bottom:12px;z-index:6;display:flex;align-items:center;gap:4px;
+  padding:5px 6px;border-radius:10px;background:rgba(11,14,20,.86);border:1px solid var(--line);
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);box-shadow:0 8px 24px rgba(0,0,0,.35);}
+.zoom-bar .tool{width:30px;height:30px;font-size:16px;font-weight:700;line-height:1}
+.zoom-bar .vsep{height:18px}
+.zoom-label{min-width:56px;padding:0 6px;height:30px;border:1px solid transparent;border-radius:8px;
+  background:transparent;color:var(--text);font-size:11px;cursor:pointer;text-align:center;white-space:nowrap;}
+.zoom-label:hover{border-color:var(--line);background:rgba(255,255,255,.04);color:var(--amber)}
+.zoom-preset{width:auto !important;padding:0 9px;font-size:11px !important;font-family:var(--font-b);font-weight:700;white-space:nowrap}
+.zoom-preset.active{color:var(--cyan);background:rgba(34,211,238,.12);border-color:rgba(34,211,238,.45);box-shadow:none}
+@media (max-width:640px){
+  .zoom-bar{right:8px;bottom:8px;gap:3px;padding:4px}
+  .zoom-label{min-width:48px;font-size:10px}
+  .zoom-preset{padding:0 7px}
+}
+
 /* ── киноплёнка ── */
 .filmstrip{display:flex;gap:10px;padding:10px;background:var(--surface);border:1px solid var(--line);border-top:none;overflow-x:auto;}
 .slot{display:flex;flex-direction:column;gap:5px;background:none;border:none;cursor:pointer;min-width:104px;color:var(--muted);transition:.15s;}
@@ -198,10 +215,15 @@ body{
 .tl-step.active .tl-num{background:var(--grad-hot);color:#1A1206}
 .tl-step.done .tl-num{background:rgba(124,227,139,.18);color:var(--success)}
 .tl-step.future{opacity:.8}
-.timeline + .hints{border-top:1px solid var(--line)}
-.hints{display:flex;gap:16px;flex-wrap:wrap;padding:7px 4px;font-size:10.5px;color:var(--dim);
-  border:1px solid var(--line);border-top:none;border-radius:0 0 var(--r) var(--r);background:var(--surface);}
+.hints{padding:10px 12px;font-size:11px;color:var(--dim);
+  border:1px solid var(--line);border-top:none;background:var(--surface2);}
+.hints[hidden]{display:none !important}
+.hints-title{font-family:var(--font-b);font-weight:700;font-size:11px;color:var(--text);margin-bottom:8px;letter-spacing:.02em}
+.hints-grid{display:flex;gap:8px 16px;flex-wrap:wrap}
+.hints-grid span{white-space:nowrap}
 .hints b{color:var(--amber);font-weight:600}
+.help-btn{width:30px;height:30px;padding:0;font-size:14px;font-weight:800;line-height:1;flex:none;margin-left:4px}
+.help-btn.active{color:var(--cyan);border-color:rgba(34,211,238,.5);background:rgba(34,211,238,.1)}
 
 /* ── правая панель ── */
 .panel{overflow-y:auto;min-height:0;display:flex;flex-direction:column;gap:12px;padding-right:2px;}
@@ -324,7 +346,7 @@ textarea::placeholder{color:var(--dim)}
   .top-actions .btn{padding:6px 8px;font-size:11px;gap:4px;white-space:nowrap}
   .btn{padding:8px 11px;font-size:12px}
   .stage-meta{display:none}
-  .hints span:nth-child(n+5){display:none}
+  .hints-grid span:nth-child(n+7){display:none}
   .timeline{padding:6px 7px;gap:6px}
   .tl-title{display:none}
   .tl-sub{display:none}

@@ -9,7 +9,7 @@ import {
 import {
   api, abortInflight, xhrUpload, wrap, toast, showConfirm,
 } from './api.js';
-import { sizeCanvases, replayStrokes } from './canvas.js';
+import { sizeCanvases, replayStrokes, resetZoom } from './canvas.js';
 import {
   setView, setMode, setTool, setSlot, updateGates, setBusy, renderCornerInfo, clearQuadAlert, rollSeed,
 } from './ui.js';
@@ -55,6 +55,7 @@ function resetState(full) {
     els.dropzone.style.display = '';
     setMode('mask'); setTool('brush');
   }
+  resetZoom();
   setView(null); replayStrokes(); updateGates();
 }
 
@@ -91,6 +92,7 @@ const uploadSource = wrap(async f => {
   els.srcInfo.textContent = `${j.width}×${j.height}`;
   els.tempNote.textContent = 'temp/' + j.dir;
   setSlot('source', j.url);
+  resetZoom();
   sizeCanvases(); setView('source'); setMode('mask');
   toast('success', `Фото загружено · сессия ${j.dir}`);
   els.dzBar.style.width = '0';
@@ -197,6 +199,7 @@ export const restoreSession = wrap(async () => {
   if (st.history) applyHistory(st.history);
   if (S.hasRepl) { if (!S.quad) initQuad(); setMode('shield'); }
   else setMode('mask');
+  resetZoom();
   sizeCanvases();
   setView(files['cleaned.png'] ? 'cleaned' : 'source');
   toast('info', 'Сессия восстановлена: ' + sid);

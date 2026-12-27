@@ -340,6 +340,29 @@ export function initCompose() {
       if (epoch === S.epoch && sid === S.sid) { S.detectBusy = false; updateGates(); }
     }
   }));
+
+  els.btnFrameAuto?.addEventListener('click', wrap(async () => {
+    if (!S.sid || S.busy || S.detectBusy) return;
+    const epoch = S.epoch, sid = S.sid;
+    S.detectBusy = true; updateGates();
+    try {
+      const j = await api(`/api/v1/s/${sid}/detect-frame`, {}, 'POST');
+      if (epoch !== S.epoch || sid !== S.sid) return;
+      S.quadCands = Array.isArray(j.candidates) ? j.candidates : [];
+      S.quadCandIdx = -1;
+      if (!j.found || !j.quad || !quadValid(j.quad)) {
+        toast('warn', j.note || 'Рамка не найдена — поставьте углы вручную');
+        return;
+      }
+      if (!applyAutoCandidate(S.quadCands.length ? S.quadCands : [{ quad: j.quad, score: j.score }], 0)) {
+        toast('warn', 'Детектор рамки вернул некорректные углы');
+        return;
+      }
+      toast('success', `Рамка найдена · ${j.ms} мс`);
+    } finally {
+      if (epoch === S.epoch && sid === S.sid) { S.detectBusy = false; updateGates(); }
+    }
+  }));
   els.btnQuadOrder.addEventListener('click', () => {
     if (!S.quad || !S.hasRepl || S.busy) return;
     const ordered = orderQuad(S.quad);

@@ -644,6 +644,33 @@ def build_router(svc: AppServices) -> APIRouter:
             "note": res["note"],
         }
 
+    @router.post("/s/{sid}/detect-frame")
+    async def api_detect_frame(sid: str, owner: str = Depends(owner_of)) -> dict[str, Any]:
+        s = store.get(sid, owner)
+        src = s.base_path()
+        if not src.is_file():
+            raise HTTPException(404, "Исходное фото сессии не найдено")
+
+        def run() -> dict[str, Any]:
+            img = pipeline.imread(src)
+            return detect.detect_frame_quad(img)
+
+        res = await run_in_threadpool(run)
+        cands = [
+            {"quad": c["quad"], "score": c["score"], "label": c["label"]} for c in res["candidates"]
+        ]
+        top = cands[0] if cands else None
+        return {
+            "found": top is not None,
+            "quad": top["quad"] if top else None,
+            "score": top["score"] if top else 0.0,
+            "label": top["label"] if top else None,
+            "candidates": cands,
+            "engine": res["engine"],
+            "ms": int(res["ms"]),
+            "note": res.get("note"),
+        }
+
     @router.post("/s/{sid}/compose")
     def api_compose(sid: str, body: ComposeBody, owner: str = Depends(owner_of)) -> dict[str, Any]:
         s = store.get(sid, owner)

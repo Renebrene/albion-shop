@@ -42,6 +42,7 @@ export const S = {
   steps: 24, busy: false, guides: true, compare: false, comparePos: .5, compareBase: 'source',
   activeCorner: 0, quadError: null,
   hoverCorner: -1, hoverInside: false,
+  spaceHeld: false,
   // Автопоиск щита (4.3): найденный quad, флаг «оставить при загрузке замены»,
   // кандидаты для перебора повторным нажатием и индикатор запроса.
   quadAuto: false, detectBusy: false, quadCands: [], quadCandIdx: -1,
@@ -53,8 +54,11 @@ export const CAPS = { lama: false, cuda: false, comfyui: false, comfyui_model: n
 /** Загруженные изображения по слотам: source, cleaned, replacement, result. */
 export const IMG = {};
 
-/** Геометрия вписанного в холст изображения. */
-export const V = { vw: 0, vh: 0, k: 1, ox: 0, oy: 0, iw: 0, ih: 0 };
+/** Геометрия вписанного в холст изображения + зум/пан пользователя. */
+export const V = {
+  vw: 0, vh: 0, k: 1, ox: 0, oy: 0, iw: 0, ih: 0,
+  fitK: 1, zoom: 1, panX: 0, panY: 0, zoomMode: 'fit',
+};
 
 export const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 export const coarse = matchMedia('(pointer: coarse)').matches;
@@ -78,6 +82,8 @@ export const els = {};
   'compareCtl', 'compareBaseSel', 'fmtSel', 'btnExport2', 'btnCleanDl', 'tempNote',
   'btnJobCancel', 'onboard', 'btnOnboardClose', 'hints',
   'toasts', 'confirmBox', 'confirmTitle', 'confirmText', 'confirmOk', 'confirmCancel', 'fileSource', 'fileRepl',
+  'zoomBar', 'btnZoomOut', 'btnZoomIn', 'btnZoomFit', 'btnZoom100', 'zoomLabel',
+  'btnFrameAuto',
 ].forEach(id => els[id] = $(id));
 
 export const ctxB = els.cvBase.getContext('2d');
