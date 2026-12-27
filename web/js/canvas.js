@@ -329,14 +329,34 @@ function drawUi(t) {
     ctxU.textAlign = 'left'; ctxU.fillText('ПОСЛЕ', dx + 20, V.oy + 16);
     ctxU.restore();
   }
-  if (ptr.inside && !S.busy && S.mode !== 'shield' && paintable()) {
+  if (ptr.inside && !S.busy && !S.spaceHeld && canPaint()) {
     const r = Math.max(2, S.brushSize * V.k / 2);
+    const color = S.tool === 'eraser' ? '#22D3EE' : (S.tool === 'protect' ? '#38BDF8' : (S.tool === 'occluder' ? '#34D399' : '#FF3D8A'));
     ctxU.save();
-    ctxU.strokeStyle = S.tool === 'eraser' ? '#22D3EE' : '#FF3D8A';
-    ctxU.lineWidth = 1.4; ctxU.setLineDash(S.tool === 'eraser' ? [4, 4] : []);
+    ctxU.strokeStyle = color;
+    ctxU.lineWidth = 1.5; ctxU.setLineDash(S.tool === 'eraser' ? [4, 4] : []);
     ctxU.beginPath(); ctxU.arc(ptr.x, ptr.y, r, 0, 7); ctxU.stroke();
-    ctxU.fillStyle = ctxU.strokeStyle;
-    ctxU.beginPath(); ctxU.arc(ptr.x, ptr.y, 1.6, 0, 7); ctxU.fill();
+    ctxU.shadowColor = 'rgba(0,0,0,.8)'; ctxU.shadowBlur = 2;
+    ctxU.strokeStyle = 'rgba(0,0,0,.45)'; ctxU.lineWidth = 2.5; ctxU.setLineDash(S.tool === 'eraser' ? [4, 4] : []);
+    ctxU.beginPath(); ctxU.arc(ptr.x, ptr.y, r, 0, 7); ctxU.stroke();
+    ctxU.shadowBlur = 0;
+    ctxU.strokeStyle = color; ctxU.lineWidth = 1.5;
+    ctxU.beginPath(); ctxU.arc(ptr.x, ptr.y, r, 0, 7); ctxU.stroke();
+    // центральная точка
+    ctxU.setLineDash([]);
+    ctxU.fillStyle = color;
+    ctxU.beginPath(); ctxU.arc(ptr.x, ptr.y, 1.8, 0, 7); ctxU.fill();
+    // перекрестие для точности
+    const cr = Math.min(r, 8);
+    if (r > 6) {
+      ctxU.strokeStyle = color; ctxU.lineWidth = 1;
+      ctxU.beginPath();
+      ctxU.moveTo(ptr.x - cr, ptr.y); ctxU.lineTo(ptr.x - 3, ptr.y);
+      ctxU.moveTo(ptr.x + 3, ptr.y); ctxU.lineTo(ptr.x + cr, ptr.y);
+      ctxU.moveTo(ptr.x, ptr.y - cr); ctxU.lineTo(ptr.x, ptr.y - 3);
+      ctxU.moveTo(ptr.x, ptr.y + 3); ctxU.lineTo(ptr.x, ptr.y + cr);
+      ctxU.stroke();
+    }
     ctxU.restore();
   }
 }
