@@ -595,14 +595,70 @@ def detect_classic(
     return out
 
 
+def _projection_bbox(mask: np.ndarray, min_frac: float = 0.08) -> tuple[int, int, int, int] | None:
+    """BBox содержимого по проекциям (устойчив к шуму у краёв)."""
+    h, w = mask.shape[:2]
+    row = (mask > 0).mean(axis=1)
+    col = (mask > 0).mean(axis=0)
+    thr_r = max(min_frac, float(row.max()) * 0.25)
+    thr_c = max(min_frac, float(col.max()) * 0.25)
+    ys = np.where(row >= thr_r)[0]
+    xs = np.where(col >= thr_c)[0]
+    if len(xs) < 2 or len(ys) < 2:
+        return None
+    return int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1
+
+
+def _refine_edge(gray: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> tuple[int, int, int, int]:
+    """Уточняет bbox по максимальному градиенту в узкой полосе у каждой границы."""
+    h, w = gray.shape[:2]
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
+    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+    mx = max(4, int(bw * 0.06))
+    my = max(4, int(bh * 0.06))
+
+    def best_x(xc: int, sign: int) -> int:
+        lo = max(0, xc - mx)
+        hi = min(w - 1, xc + mx)
+        if hi <= lo:
+            return xc
+        strip = np.abs(gx[y0:y1, lo : hi + 1]).mean(axis=0)
+        if strip.size == 0:
+            return xc
+        # предпочитаем пик рядом с исходной позицией
+        idx = int(np.argmax(strip))
+        return lo + idx
+
+    def best_y(yc: int, sign: int) -> int:
+        lo = max(0, yc - my)
+        hi = min(h - 1, yc + my)
+        if hi <= lo:
+            return yc
+        strip = np.abs(gy[lo : hi + 1, x0:x1]).mean(axis=1)
+        if strip.size == 0:
+            return yc
+        idx = int(np.argmax(strip))
+        return lo + idx
+
+    nx0 = best_x(x0, 1)
+    nx1 = best_x(x1, -1)
+    ny0 = best_y(y0, 1)
+    ny1 = best_y(y1, -1)
+    if nx1 - nx0 < bw * 0.5 or ny1 - ny0 < bh * 0.5:
+        return x0, y0, x1, y1
+    return nx0, ny0, nx1, ny1
+
+
 def detect_frame(
-    img: np.ndarray, *, max_candidates: int = 3, work_side: int = 1000
+    img: np.ndarray, *, max_candidates: int = 3, work_side: int = 1200
 ) -> list[dict[str, Any]]:
     """Находит углы изображения внутри рамки по краям кадра.
 
-    Рамка может быть чёрной, серой или почти любой однотонной: детектор ищет
-    контрастную границу между краем кадра (рамкой) и содержимым. Возвращает
-    кандидаты с нормализованным quad.
+    Рамка может быть чёрной, серой или однотонной: ищет контрастную границу
+    между краем кадра (рамкой) и содержимым по цвету/яркости/градиенту.
+    Возвращает кандидаты с нормализованным quad.
     """
     h0, w0 = img.shape[:2]
     if h0 < 20 or w0 < 20:
@@ -616,27 +672,29 @@ def detect_frame(
     h, w = small.shape[:2]
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-    # 1) Контраст от цвета рамки (работает для чёрной/серой/белой рамки).
-    border = np.concatenate([small[0, :, :], small[-1, :, :], small[:, 0, :], small[:, -1, :]], axis=0)
+    # Рамка — полосы по краям (толщина адаптивная).
+    band = max(4, int(min(h, w) * 0.04))
+    border = np.concatenate(
+        [small[:band, :, :].reshape(-1, 3), small[-band:, :, :].reshape(-1, 3),
+         small[:, :band, :].reshape(-1, 3), small[:, -band:, :].reshape(-1, 3)],
+        axis=0,
+    )
     border_med = np.median(border, axis=0).astype(np.float32)
+    border_mad = float(np.median(np.max(np.abs(border.astype(np.float32) - border_med), axis=1)))
+
+    # Цветовое/яркостное отличие от рамки.
     diff = np.max(np.abs(small.astype(np.float32) - border_med[None, None, :]), axis=2)
-    # Порог: заметное отличие от рамки (но не шум сжатия).
-    border_spread = float(np.percentile(np.max(np.abs(border.astype(np.float32) - border_med), axis=1), 90))
-    thr = max(16.0, min(70.0, border_spread * 2.5 + 18.0))
+    thr = max(14.0, min(80.0, border_mad * 2.2 + 16.0))
     mask_color = (diff > thr).astype(np.uint8) * 255
 
-    # 2) Градиентная маска: сильные края по яркости (подхватывает контрастную границу).
+    # Градиент (граница баннера внутри рамки).
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
     mag = cv2.magnitude(gx, gy)
     mag_u8 = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     _, mask_edge = cv2.threshold(mag_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    # Замыкаем границы в контур.
     mask_edge = cv2.morphologyEx(mask_edge, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
-
-    # Объединяем: «не похоже на рамку» ИЛИ внутренняя область от замкнутых краёв.
-    # Заполняем замкнутые контуры градиентной маски.
     contours_e, _ = cv2.findContours(mask_edge, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     mask_fill = np.zeros((h, w), np.uint8)
     for c in contours_e:
@@ -644,25 +702,20 @@ def detect_frame(
             cv2.drawContours(mask_fill, [c], -1, 255, -1)
 
     mask = cv2.bitwise_or(mask_color, mask_fill)
-
-    # Морфология: убираем шум у краёв, сохраняем крупную внутреннюю область.
     kernel = np.ones((7, 7), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
-    # Немного отступаем от края кадра, чтобы рамка по самому краю не прилипала.
-    m = max(2, int(min(h, w) * 0.005))
+
+    # Убираем самую рамку по краям от рассмотрения.
+    m = max(2, int(min(h, w) * 0.008))
     mask[:m, :] = 0
     mask[-m:, :] = 0
     mask[:, :m] = 0
     mask[:, -m:] = 0
 
-    # Берём компоненту, связанную с центром кадра (содержимое).
     n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if n <= 1:
-        # fallback: без обнуления краёв
-        mask2 = cv2.bitwise_or(mask_color, mask_fill)
-        mask2 = cv2.morphologyEx(mask2, cv2.MORPH_CLOSE, kernel, iterations=2)
-        mask2 = cv2.morphologyEx(mask2, cv2.MORPH_OPEN, kernel, iterations=1)
+        mask2 = cv2.morphologyEx(cv2.bitwise_or(mask_color, mask_fill), cv2.MORPH_CLOSE, kernel, iterations=2)
         n, labels, stats, _ = cv2.connectedComponentsWithStats(mask2, connectivity=8)
         if n <= 1:
             return []
@@ -675,40 +728,48 @@ def detect_frame(
             return []
         center_label = max(areas)[1]
     comp = (labels == center_label).astype(np.uint8) * 255
-    contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return []
-    contour = max(contours, key=cv2.contourArea)
-    area = float(cv2.contourArea(contour))
-    frame_area = float(w * h)
-    if area >= frame_area * 0.999 or area < frame_area * 0.05:
-        return []
 
-    peri = float(cv2.arcLength(contour, True))
+    # Приоритет: проекционный bbox (стабилен для рамок), затем уточнение градиентом.
+    bbox = _projection_bbox(comp, min_frac=0.06)
     quad: np.ndarray | None = None
-    for eps in (0.008, 0.012, 0.02, 0.03, 0.04, 0.06):
-        approx = cv2.approxPolyDP(contour, eps * peri, True).reshape(-1, 2)
-        if len(approx) == 4:
-            quad = approx.astype(np.float32)
-            break
+    if bbox is not None:
+        x0, y0, x1, y1 = bbox
+        # Уточнение по градиенту.
+        x0, y0, x1, y1 = _refine_edge(gray, x0, y0, x1, y1)
+        # Небольшой отступ внутрь/наружу не нужен, но clamp.
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(w, x1), min(h, y1)
+        if x1 - x0 > 20 and y1 - y0 > 20:
+            quad = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
+
+    # Если проекция не дала результата, пробуем контур.
     if quad is None:
-        rect = cv2.minAreaRect(contour)
-        quad = cv2.boxPoints(rect).astype(np.float32)
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return []
+        contour = max(contours, key=cv2.contourArea)
+        area = float(cv2.contourArea(contour))
+        if area < (h * w) * 0.05 or area >= (h * w) * 0.999:
+            return []
+        peri = float(cv2.arcLength(contour, True))
+        for eps in (0.008, 0.012, 0.02, 0.03, 0.04, 0.06):
+            approx = cv2.approxPolyDP(contour, eps * peri, True).reshape(-1, 2)
+            if len(approx) == 4:
+                quad = approx.astype(np.float32)
+                break
+        if quad is None:
+            rect = cv2.minAreaRect(contour)
+            quad = cv2.boxPoints(rect).astype(np.float32)
+
     ordered = _order_and_check(quad)
     if ordered is None:
-        hull = cv2.convexHull(contour)
-        peri_h = float(cv2.arcLength(hull, True))
-        for eps in (0.01, 0.02, 0.03, 0.05, 0.08):
-            approx = cv2.approxPolyDP(hull, eps * peri_h, True).reshape(-1, 2)
-            if len(approx) == 4:
-                ordered = _order_and_check(approx.astype(np.float32))
-                if ordered is not None:
-                    break
-        if ordered is None:
-            rect = cv2.minAreaRect(contour)
-            ordered = _order_px(cv2.boxPoints(rect).astype(np.float32))
+        # fallback: axis-aligned bbox from mask
+        bbox2 = _projection_bbox(comp, min_frac=0.05)
+        if bbox2 is None:
+            return []
+        x0, y0, x1, y1 = bbox2
+        ordered = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
 
-    # Отсекаем результат, совпадающий с целым кадром (рамки нет).
     norm = _normalized_quad(ordered / k, w0, h0)
     xs = [p[0] for p in norm]
     ys = [p[1] for p in norm]
